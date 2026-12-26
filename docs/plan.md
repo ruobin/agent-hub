@@ -1,6 +1,6 @@
 # Plan
 
-Steps 1 and 2 come first. Then we measure and decide whether to go on.
+Steps 1 and 2 are done. Next we measure and decide whether to go on.
 
 ## Experiments
 
@@ -71,17 +71,23 @@ A live check with real Codex passed all six parts: two threads at once, approval
 gone), closing when idle, resuming with memory intact, and a clean shutdown. The daemon used 3.4 MB
 at start and 4.6 MB with two agents. That is a tiny workload, not the go/no-go test.
 
-**Known gap:** if Codex itself is killed, a command it was running can survive. Step 2 covers this.
+## Step 2: Crash recovery (done 2026-12-27)
 
-## Step 2: Crash recovery
+- [x] Startup recovery, as in [recovery.md](recovery.md)
+- [x] Record agent processes, and stop leftovers and their commands
+- [x] Fake agent that counts prompts and commands
+- [x] Tests for crash points C1–C7, 20 times in a row
+- [x] Live test with real Codex
 
-- [ ] Startup recovery, as in [recovery.md](recovery.md)
-- [ ] Record agent processes, and stop leftovers and their commands
-- [ ] Fake agent that counts the prompts it receives
-- [ ] Tests for crash points C1–C7
-- [ ] One live test: kill the daemon mid-turn with real Codex
+The live test killed the daemon at 7 moments and Codex at 4. All 11 passed: no command ran twice, nothing
+was left running, and every turn was settled without needing review.
 
-**Done when** C1–C7 pass 20 times in a row.
+| Killed | Outcome |
+|---|---|
+| Daemon, up to 0.3 s after sending | Sent again, then completed |
+| Daemon, 0.8 s or later | `interrupted` |
+| Codex, up to 1.5 s after sending | Sent again, then completed |
+| Codex, while its command ran | `interrupted`, command stopped |
 
 ## Go/no-go
 

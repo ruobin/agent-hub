@@ -1,8 +1,5 @@
 # Crash recovery
 
-> **Not built yet, apart from sending a prompt and Stop.** For now, a turn that was `starting` or
-> `running` when the daemon or Codex died becomes `needs_review`.
-
 ## Promises
 
 1. Once a command is acknowledged, it is on disk. This covers a daemon crash. After a power
@@ -21,7 +18,8 @@ queued ──> starting ──> running ──> completed | failed | interrupted
               └────────────┴──(crash, outcome unclear)──> needs_review
 ```
 
-`needs_review` offers two choices: **send again** or **mark as stopped**.
+A turn in `needs_review` does not block its thread. Check the folder, then either send its prompt again
+with `hub retry`, or just carry on.
 
 ## Sending a prompt
 
@@ -34,24 +32,28 @@ Step 2 matters most. A turn still marked `queued` was certainly never sent.
 
 ## After a daemon crash
 
-On startup, before accepting commands:
+On startup, for each thread with unfinished turns or recorded processes:
 
-1. Take the single-instance lock. If another daemon holds it, exit.
-2. Wait for leftover agents listed in `agent_process` to exit, then stop any that remain. Codex
-   normally exits by itself within a second of the daemon dying. Signal a process group only if the PID
-   **and start time** both match, because the system reuses PIDs.
-3. Mark open approvals as expired. The request died with the process.
-4. Settle each unfinished turn using the table below.
+1. Wait up to 2 seconds for its old processes to exit, then stop any that remain. Codex normally exits
+   by itself within a second. A process counts as ours only if its PID **and start time** both match,
+   because the system reuses PIDs.
+2. Settle each unfinished turn using the table below. Open approvals expire with the turn.
+
+Other threads can be used meanwhile. New prompts for this thread wait.
 
 | What we find | What we do |
 |---|---|
 | `queued` | Send it. It never left |
 | Our turn ID, turn completed | Import the missing items, mark `completed` |
 | Our turn ID, turn failed | Import the missing items, mark `failed` |
-| Our turn ID, turn unfinished or interrupted | Import what exists, mark `interrupted`, offer Continue |
-| Message ID absent, and the old process is confirmed gone | Send it again |
-| Message ID absent, but the old process may still be running | `needs_review` |
+| Our turn ID, turn unfinished or interrupted | Import what exists, mark `interrupted` |
+| Turn ID absent, and the old processes are confirmed gone | Send it again, once |
+| Turn ID absent, but the user had asked to stop it | `interrupted` |
+| Turn ID absent, and anything looks odd | `needs_review` |
 | Codex's history cannot be read | `needs_review` |
+
+"Odd" means the old processes may still be running, we have items from the turn, the prompt was already
+sent twice, or a thread that had earlier turns has vanished from Codex.
 
 To look, we start Codex, call `thread/read` with `includeTurns`, and search for a
 `userMessage` whose `clientId` is our turn ID.
@@ -60,13 +62,23 @@ To look, we start Codex, call `thread/read` with `includeTurns`, and search for 
 message was missing, in 21 such cases. The owner agreed to this on 2026-12-27. It is evidence, not
 proof, so run E2 again when Codex changes.
 
+**Item IDs in Codex's history match the live ones,** so importing updates what we have and adds no
+duplicates. If we hold more of a message than Codex saved, we keep ours.
+
 An interrupted turn never continues by itself. That avoids a loop where a turn that crashes
 the daemon is restarted forever.
 
 ## After an agent crash
 
-If only the Codex process dies, the daemon settles that thread the same way. Other threads
-are unaffected. The session restarts when the next prompt arrives, not in a loop.
+If only the Codex process dies, the daemon settles that thread the same way, at once. Other threads are
+unaffected.
+
+A killed Codex leaves its commands running, and they lose the link to their parent. So while a command
+runs, we record everything below Codex: 0.3 seconds after it starts, then every 10 seconds. **A process
+that appears between two records can be missed.**
+
+We watch the Codex process itself. Its output closing is not enough, because a surviving command can hold
+the pipe open.
 
 ## Stop
 
@@ -83,7 +95,7 @@ For a normal shutdown, close Codex's stdin. It saves its history and stops its c
 
 ## Crash points to test
 
-The tests kill the daemon with SIGKILL at each point, restart it, and check the result.
+The tests in `tests/crash.rs` kill the daemon with SIGKILL at each point, restart it, and check the result.
 
 | # | Killed | Expected |
 |---|---|---|
@@ -95,5 +107,5 @@ The tests kill the daemon with SIGKILL at each point, restart it, and check the 
 | C6 | While an approval is open | Approval expired, turn `interrupted` |
 | C7 | After Codex finishes, before we save it | `completed`, with nothing missing |
 
-In C3 and C4 the prompt may be sent a second time, but no command may ever run twice. In every other
+In C4 the prompt may be sent a second time, but no command may ever run twice. In every other
 case the fake agent must receive the prompt no more than once.

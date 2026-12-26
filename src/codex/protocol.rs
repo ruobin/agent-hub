@@ -1,7 +1,8 @@
 //! The few app-server messages we use. `tests/schema.rs` checks what we send.
 
-use crate::agent::AgentItem;
-use crate::model::{Access, Decision, ItemKind, ItemStatus, Thread};
+use crate::agent::{AgentItem, Found};
+use crate::model::{Access, Decision, ItemKind, ItemStatus, Thread, TurnStatus};
+use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
 pub fn initialize() -> Value {
@@ -38,6 +39,33 @@ pub fn open_thread(t: &Thread) -> (&'static str, Value) {
             ("thread/resume", p.into())
         }
     }
+}
+
+pub fn read_thread(thread: &str) -> Value {
+    json!({ "threadId": thread, "includeTurns": true })
+}
+
+/// Looks for our prompt in a `thread/read` answer.
+pub fn find_prompt(thread: &Value, message_id: &str) -> Result<Found> {
+    let turns = thread["turns"].as_array().context("Codex sent no turns")?;
+    for turn in turns {
+        let items = turn["items"].as_array().context("Codex sent a turn without items")?;
+        if items.iter().any(|i| i["type"] == "userMessage" && i["clientId"] == message_id) {
+            let (status, error) = turn_result(turn);
+            return Ok(Found::Turn { status, error, items: items.iter().filter_map(item).collect() });
+        }
+    }
+    Ok(Found::NoPrompt)
+}
+
+/// How a turn ended. One still marked as in progress was cut off, since we only ask about turns that are over.
+pub fn turn_result(turn: &Value) -> (TurnStatus, Option<String>) {
+    let status = match turn["status"].as_str() {
+        Some("completed") => TurnStatus::Completed,
+        Some("interrupted" | "inProgress") => TurnStatus::Interrupted,
+        _ => TurnStatus::Failed,
+    };
+    (status, turn["error"]["message"].as_str().map(str::to_owned))
 }
 
 pub fn start_turn(thread: &str, message_id: &str, text: &str, effort: Option<&str>) -> Value {

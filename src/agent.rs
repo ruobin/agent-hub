@@ -69,7 +69,21 @@ pub struct AgentItem {
     pub output: Option<String>,
 }
 
+/// What an agent's saved history says about a prompt.
+#[derive(Debug)]
+pub enum Found {
+    Turn {
+        status: TurnStatus,
+        error: Option<String>,
+        items: Vec<AgentItem>,
+    },
+    /// The agent knows the thread but not the prompt.
+    NoPrompt,
+    NoThread,
+}
+
 pub struct AgentHandle {
+    pub pid: Option<u32>,
     pub commands: mpsc::Sender<AgentCommand>,
     pub events: mpsc::Receiver<AgentEvent>,
 }

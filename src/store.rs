@@ -1,13 +1,15 @@
 //! SQLite. One thread owns the connection, so writes are ordered and never block the runtime.
 
 use crate::model::*;
+use crate::process::ProcessId;
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-const SCHEMA_VERSION: i64 = 1;
-const SCHEMA: &str = "
+/// Each entry takes the database one version further. Never change one that has shipped.
+const MIGRATIONS: [&str; 2] = [
+    "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
   model TEXT, effort TEXT, access TEXT NOT NULL, native_id TEXT,
@@ -31,7 +33,16 @@ CREATE TABLE approval (
   turn_id TEXT NOT NULL REFERENCES turn(id), kind TEXT NOT NULL, detail TEXT NOT NULL,
   reason TEXT, status TEXT NOT NULL, decision TEXT);
 CREATE INDEX approval_by_turn ON approval(turn_id);
-";
+",
+    // `attempts` counts how often the prompt was sent. `stopping` means the user asked to stop it.
+    "
+ALTER TABLE turn ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turn ADD COLUMN stopping INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE agent_process (
+  thread_id TEXT NOT NULL REFERENCES thread(id), pid INTEGER NOT NULL, started TEXT NOT NULL,
+  PRIMARY KEY (thread_id, pid, started)) WITHOUT ROWID;
+",
+];
 
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
@@ -59,11 +70,12 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        match conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-            0 => conn
-                .execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?,
-            SCHEMA_VERSION => {}
-            v => return Err(anyhow!("database version {v} is not supported by this build")),
+        let version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? as usize;
+        let Some(todo) = MIGRATIONS.get(version..) else {
+            return Err(anyhow!("database version {version} is newer than this build supports"));
+        };
+        for (i, sql) in todo.iter().enumerate() {
+            conn.execute_batch(&format!("BEGIN; {sql} PRAGMA user_version = {}; COMMIT;", version + i + 1))?;
         }
         let (events, _) = broadcast::channel(4096);
         let (jobs, mut queue) = mpsc::channel::<Job>(256);
@@ -253,8 +265,36 @@ pub fn threads_with_open_turns(db: &Connection) -> Result<Vec<String>> {
     Ok(db.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Threads whose agent may have outlived an earlier daemon.
+pub fn threads_with_processes(db: &Connection) -> Result<Vec<String>> {
+    let sql = "SELECT DISTINCT thread_id FROM agent_process";
+    Ok(db.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn processes(db: &Connection, thread_id: &str) -> Result<Vec<ProcessId>> {
+    let mut q = db.prepare_cached("SELECT pid, started FROM agent_process WHERE thread_id = ?1")?;
+    let rows = q.query_map([thread_id], |r| Ok(ProcessId { pid: r.get(0)?, started: r.get(1)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn add_processes(db: &Connection, thread_id: &str, ids: &[ProcessId]) -> Result<()> {
+    for p in ids {
+        let sql = "INSERT OR IGNORE INTO agent_process (thread_id, pid, started) VALUES (?1, ?2, ?3)";
+        db.execute(sql, params![thread_id, p.pid, p.started])?;
+    }
+    Ok(())
+}
+
+pub fn forget_processes(db: &Connection, thread_id: &str, ids: &[ProcessId]) -> Result<()> {
+    for p in ids {
+        let sql = "DELETE FROM agent_process WHERE thread_id = ?1 AND pid = ?2 AND started = ?3";
+        db.execute(sql, params![thread_id, p.pid, p.started])?;
+    }
+    Ok(())
+}
+
 /// A turn's items. Text still streaming is put together from its chunks.
-fn items(db: &Connection, turn_id: &str) -> Result<Vec<Item>> {
+pub fn items(db: &Connection, turn_id: &str) -> Result<Vec<Item>> {
     let mut q = db.prepare_cached(
         "SELECT id, turn_id, native_id, kind, status, title,
                 text || coalesce((SELECT group_concat(text, '' ORDER BY seq) FROM item_chunk WHERE item_id = item.id), ''),

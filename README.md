@@ -7,9 +7,9 @@ agents that speak ACP (Agent Client Protocol).
 It borrows ideas from [T3 Code](https://github.com/pingdotgg/t3code) but is a new
 program, not a port. It is not affiliated with T3 Tools.
 
-**Status: step 1 works.** You can run several Codex threads from the command line, with approvals,
-stop and resume. Crash recovery (step 2) is not built: after a daemon crash, a turn in progress is
-marked `needs_review`, and you decide what to do.
+**Status: steps 1 and 2 work.** You can run several Codex threads from the command line, with approvals,
+stop and resume. If the daemon or Codex crashes, each turn is settled by checking Codex's own history.
+Next is the go/no-go test in [docs/plan.md](docs/plan.md#gono-go).
 
 ## Use it
 
@@ -26,6 +26,7 @@ hub send 3f2a "Explain this project"    # the first few characters of an ID are 
 hub watch 3f2a                          # recent turns, then live
 hub approve 91bc                        # or --deny, or --session
 hub stop 3f2a                           # also drops waiting prompts
+hub retry 3f2a                          # send the last prompt again, if it did not complete
 hub list
 ```
 
@@ -39,8 +40,8 @@ By default an agent can write only in its folder and asks before going further. 
 | `AGENT_HUB_CODEX` | `codex` |
 | `AGENT_HUB_LOG` | `info` |
 
-`cargo test` uses recorded sessions and no Codex account. `python3 experiments/live_step1.py` checks
-the release build against real Codex with a few small prompts.
+`cargo test` uses recorded sessions and no Codex account. `experiments/live_step1.py` and
+`live_step2.py` check the release build against real Codex with a few small prompts.
 
 ## Docs
 

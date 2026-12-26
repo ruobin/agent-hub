@@ -1,7 +1,7 @@
 //! One `codex app-server` process serving one thread.
 
 use super::protocol;
-use crate::agent::{AgentCommand, AgentEvent, AgentHandle};
+use crate::agent::{AgentCommand, AgentEvent, AgentHandle, Found};
 use crate::model::{ItemKind, ItemStatus, Thread, TurnStatus};
 use crate::process;
 use anyhow::{Context, Result, anyhow, bail};
@@ -13,11 +13,15 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 
 const MAX_LINE: u64 = 64 * 1024 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to keep reading after Codex has exited.
+const LAST_LINES: Duration = Duration::from_millis(300);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
@@ -58,7 +62,16 @@ struct Session {
     turn: Option<ActiveTurn>,
 }
 
-pub fn spawn(thread: Thread, config: SessionConfig) -> Result<AgentHandle> {
+/// A started process, before anything has been said to it.
+struct Started {
+    child: Child,
+    session: Session,
+    handle: AgentHandle,
+    last_words: Arc<Mutex<VecDeque<String>>>,
+    stderr_done: JoinHandle<()>,
+}
+
+fn start(thread: Thread, config: SessionConfig) -> Result<Started> {
     let mut child = Command::new(&config.program)
         .arg("app-server")
         .envs(config.env.iter().cloned())
@@ -121,7 +134,7 @@ pub fn spawn(thread: Thread, config: SessionConfig) -> Result<AgentHandle> {
 
     let (commands_tx, commands) = mpsc::channel(64);
     let (events_tx, events) = mpsc::channel(256);
-    let mut session = Session {
+    let session = Session {
         native_id: String::new(),
         thread,
         config,
@@ -134,8 +147,14 @@ pub fn spawn(thread: Thread, config: SessionConfig) -> Result<AgentHandle> {
         questions: HashMap::new(),
         turn: None,
     };
+    let handle = AgentHandle { pid: child.id(), commands: commands_tx, events };
+    Ok(Started { child, session, handle, last_words, stderr_done })
+}
+
+pub fn spawn(thread: Thread, config: SessionConfig) -> Result<AgentHandle> {
+    let Started { mut child, mut session, handle, last_words, stderr_done } = start(thread, config)?;
     tokio::spawn(async move {
-        let result = session.run().await;
+        let result = session.run(&mut child).await;
         session.close(&mut child, result.is_ok()).await;
         let error = match result {
             Ok(()) => None,
@@ -148,12 +167,34 @@ pub fn spawn(thread: Thread, config: SessionConfig) -> Result<AgentHandle> {
         };
         let _ = session.events.send(AgentEvent::Exited { error }).await;
     });
-    Ok(AgentHandle { commands: commands_tx, events })
+    Ok(handle)
+}
+
+/// Asks a new Codex process what became of a prompt. Reading does not start or change anything.
+pub async fn find_prompt(thread: Thread, config: SessionConfig, message_id: &str) -> Result<Found> {
+    let native_id = thread.native_id.clone().context("Codex never named the thread")?;
+    let Started { mut child, mut session, handle: _handle, .. } = start(thread, config)?;
+    let read = async {
+        session.handshake().await?;
+        match session.request_now("thread/read", protocol::read_thread(&native_id)).await {
+            Ok(reply) => protocol::find_prompt(&reply["thread"], message_id),
+            Err(e) if e.to_string().contains("thread not loaded") => Ok(Found::NoThread),
+            Err(e) => Err(e),
+        }
+    };
+    let found = tokio::select! {
+        r = timeout(READ_TIMEOUT, read) => r,
+        _ = child.wait() => Ok(Err(anyhow!("Codex exited while reading its history"))),
+    };
+    session.close(&mut child, true).await;
+    found.context("Codex took over 60 seconds to read its history")?
 }
 
 impl Session {
     /// Runs until asked to shut down (`Ok`) or until something breaks (`Err`).
-    async fn run(&mut self) -> Result<()> {
+    ///
+    /// Watches the process and not only its output, which a surviving command can hold open.
+    async fn run(&mut self, child: &mut Child) -> Result<()> {
         // Opening waits for Codex, so a shutdown must be able to cut it short.
         let mut early = Vec::new();
         let mut commands = std::mem::replace(&mut self.commands, mpsc::channel(1).1);
@@ -168,6 +209,7 @@ impl Session {
                     None | Some(AgentCommand::Shutdown) => return Ok(()),
                     Some(c) => early.push(c),
                 },
+                _ = child.wait() => bail!("Codex exited while starting"),
             }
         }
         drop(open);
@@ -175,6 +217,7 @@ impl Session {
         for c in early {
             self.on_command(c).await?;
         }
+        let mut exited: Option<Instant> = None;
         loop {
             let stop_by = self.turn.as_ref().and_then(|t| t.stop_by);
             tokio::select! {
@@ -186,6 +229,11 @@ impl Session {
                 _ = sleep_until(stop_by.unwrap_or_else(Instant::now)), if stop_by.is_some() => {
                     bail!("Codex did not stop the turn in time, so it was shut down");
                 }
+                // It may have said something just before, so read that first.
+                _ = child.wait(), if exited.is_none() => exited = Some(Instant::now() + LAST_LINES),
+                _ = sleep_until(exited.unwrap_or_else(Instant::now)), if exited.is_some() => {
+                    bail!("Codex exited unexpectedly");
+                }
                 line = self.lines.recv() => {
                     let msg = line.ok_or_else(|| anyhow!("Codex exited unexpectedly"))??;
                     self.on_message(msg).await?;
@@ -194,9 +242,13 @@ impl Session {
         }
     }
 
-    async fn open(&mut self) -> Result<()> {
+    async fn handshake(&mut self) -> Result<()> {
         self.request_now("initialize", protocol::initialize()).await?;
-        self.write(json!({ "method": "initialized" })).await?;
+        self.write(json!({ "method": "initialized" })).await
+    }
+
+    async fn open(&mut self) -> Result<()> {
+        self.handshake().await?;
         let (method, params) = protocol::open_thread(&self.thread);
         let reply = self.request_now(method, params).await?;
         let id = reply["thread"]["id"].as_str().context("Codex did not name the thread")?;
@@ -209,9 +261,13 @@ impl Session {
         self.stdin = None;
         if clean {
             let gone = timeout(EXIT_TIMEOUT, async {
-                // Keep reading, or Codex could block on a full pipe and never exit.
-                while self.lines.recv().await.is_some() {}
-                child.wait().await
+                loop {
+                    // Keep reading, or Codex could block on a full pipe and never exit.
+                    tokio::select! {
+                        _ = child.wait() => break,
+                        Some(_) = self.lines.recv() => {}
+                    }
+                }
             });
             if gone.await.is_ok() {
                 return;
@@ -417,12 +473,7 @@ impl Session {
                 self.emit(AgentEvent::CommandOutput { native_id, text }).await?;
             }
             "turn/completed" => {
-                let error = p["turn"]["error"]["message"].as_str().map(str::to_owned);
-                let status = match p["turn"]["status"].as_str() {
-                    Some("completed") => TurnStatus::Completed,
-                    Some("interrupted") => TurnStatus::Interrupted,
-                    _ => TurnStatus::Failed,
-                };
+                let (status, error) = protocol::turn_result(&p["turn"]);
                 let turn = self.turn.as_mut().expect("checked above");
                 if turn.stop_by.is_none() {
                     return self.end_turn(status, error).await;

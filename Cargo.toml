@@ -18,6 +18,11 @@ path = "src/main.rs"
 name = "codex-replay"
 path = "src/bin/codex_replay.rs"
 
+# A pretend Codex with a history on disk. Used by the crash tests.
+[[bin]]
+name = "fake-codex"
+path = "src/bin/fake_codex.rs"
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }

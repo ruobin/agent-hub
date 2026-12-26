@@ -67,8 +67,7 @@ are clients.
 The core sends an adapter commands (start a turn, interrupt, answer, shut down) and receives events
 (text, items, approvals, turn ended, exited). Both are plain channels; see `src/agent.rs`.
 
-Step 2 adds one question an adapter must answer after a restart: "did you receive this prompt?"
-Recovery depends on it. See [recovery.md](recovery.md).
+An adapter must also answer one question after a restart: "did you receive this prompt?" Recovery depends on it. See [recovery.md](recovery.md).
 
 We designed this against Codex alone, so expect it to change when Claude arrives.
 
@@ -83,8 +82,7 @@ Everything lives in `~/.agent-hub`, readable only by the owner. SQLite runs in W
 | `item` | Type, status, final text, name of its output file |
 | `item_chunk` | Streaming text not yet folded into its item |
 | `approval` | The question, its status, the answer |
-
-Step 2 adds `agent_process`: the PID, process group and start time of each agent.
+| `agent_process` | PID and start time of each agent process and what it started |
 
 **A turn's ID is also its message ID** at the agent. Sending a prompt again creates a new turn.
 

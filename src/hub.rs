@@ -79,7 +79,12 @@ impl Hub {
         let store = Store::open(&config.home.join("hub.sqlite"))?;
         let hub = Arc::new(Self { store, config: Arc::new(config), actors: Mutex::default(), _lock: lock });
         // Actors settle what an earlier run left open, and send prompts that never went out.
-        for id in hub.store.read(|db, _| store::threads_with_open_turns(db)).await? {
+        let unsettled = hub.store.read(|db, _| {
+            let mut ids = store::threads_with_open_turns(db)?;
+            ids.extend(store::threads_with_processes(db)?);
+            Ok(ids)
+        });
+        for id in unsettled.await? {
             hub.actor(&id).await?;
         }
         Ok(hub)

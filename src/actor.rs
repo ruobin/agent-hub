@@ -1,10 +1,11 @@
 //! The only task that changes a thread. It takes requests and agent events one at a time.
 
-use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem};
+use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem, Found};
 use crate::codex;
 use crate::hub::Config;
 use crate::model::*;
 use crate::output::OutputFile;
+use crate::process::{self, crash_point};
 use crate::store::{self, Store};
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
@@ -15,6 +16,13 @@ use tokio::time::{Instant, sleep_until};
 
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
 const FLUSH_BYTES: usize = 32 * 1024;
+/// A command needs a moment to start before it can be recorded, and may start others later.
+const RECORD_AFTER: Duration = Duration::from_millis(300);
+const RECORD_EVERY: Duration = Duration::from_secs(10);
+/// How long an agent gets to save its history and exit after its daemon dies. Codex needs about 0.3 s.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// A prompt that was lost once is sent again. Lost twice, it may be what kills the agent.
+const MAX_ATTEMPTS: i64 = 2;
 
 pub type Reply<T> = oneshot::Sender<Result<T>>;
 
@@ -61,6 +69,8 @@ struct Actor {
     piece_bytes: usize,
     flush_at: Instant,
     idle_at: Instant,
+    /// When to next record what the agent has running.
+    record_at: Option<Instant>,
     stopping: Vec<Reply<()>>,
     stop_requested: bool,
 }
@@ -81,6 +91,7 @@ pub async fn run(store: Store, config: Arc<Config>, thread: Thread, mut requests
         piece_bytes: 0,
         flush_at: Instant::now(),
         idle_at: Instant::now(),
+        record_at: None,
         stopping: Vec::new(),
         stop_requested: false,
     };
@@ -109,7 +120,7 @@ impl Actor {
         &mut self,
         requests: &mut mpsc::Receiver<Request>,
     ) -> Result<Option<oneshot::Sender<()>>> {
-        self.settle_abandoned().await?;
+        self.settle("agent-hub stopped during this turn", EXIT_GRACE).await?;
         self.next_turn().await?;
         loop {
             let has_agent = self.agent.is_some();
@@ -125,28 +136,169 @@ impl Actor {
                 e = next_event(&mut self.agent), if has_agent => {
                     self.on_event(e.unwrap_or(AgentEvent::Exited { error: Some("the agent's task failed".into()) })).await?;
                 }
+                _ = sleep_until(self.record_at.unwrap_or(self.idle_at)), if self.record_at.is_some() => {
+                    self.record_processes();
+                }
                 _ = sleep_until(self.idle_at), if idle => self.close_agent().await,
             }
         }
     }
 
-    /// Turns a previous run handed to an agent. Working out what became of them is step 2.
-    async fn settle_abandoned(&mut self) -> Result<()> {
-        let thread_id = self.thread.id.clone();
+    /// Finds out what became of turns whose agent died, by asking a new agent for its history.
+    /// See `docs/recovery.md`.
+    async fn settle(&mut self, why: &str, grace: Duration) -> Result<()> {
+        // First make sure nothing is still working on them.
+        let gone = self.stop_leftovers(grace).await?;
+        let id = self.thread.id.clone();
+        for turn in self.store.read(move |db, _| store::abandoned_turns(db, &id)).await? {
+            let found = codex::find_prompt(self.thread.clone(), self.config.codex.clone(), &turn.id).await;
+            tracing::info!(
+                "turn {}: {why}; found {}",
+                turn.id,
+                match &found {
+                    Ok(Found::Turn { status, .. }) => status.as_str(),
+                    Ok(Found::NoPrompt) => "no record of the prompt",
+                    Ok(Found::NoThread) => "no record of the thread",
+                    Err(_) => "no readable history",
+                }
+            );
+            match found {
+                Ok(Found::Turn { status, error, items }) => {
+                    self.import(turn, status, error.or_else(|| Some(why.to_owned())), items).await?;
+                }
+                Ok(Found::NoPrompt) => self.lost_prompt(turn, gone, false, why).await?,
+                Ok(Found::NoThread) => self.lost_prompt(turn, gone, true, why).await?,
+                Err(e) => {
+                    let why = format!("{why}, and its outcome is unknown: {e:#}");
+                    self.finish(turn, TurnStatus::NeedsReview, Some(why)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish(&self, mut turn: Turn, status: TurnStatus, error: Option<String>) -> Result<()> {
+        self.store.write(move |tx| tx.end_turn(&mut turn, status, error)).await
+    }
+
+    /// Fills in what the agent's history knows and we do not.
+    async fn import(
+        &self,
+        mut turn: Turn,
+        status: TurnStatus,
+        error: Option<String>,
+        items: Vec<AgentItem>,
+    ) -> Result<()> {
+        let dir = self.config.output_dir();
+        // A finished turn needs no explanation.
+        let error = error.filter(|_| status != TurnStatus::Completed);
         self.store
             .write(move |tx| {
-                for mut turn in store::abandoned_turns(&tx.db, &thread_id)? {
-                    let why = "agent-hub stopped during this turn, so its outcome is unknown";
-                    tx.end_turn(&mut turn, TurnStatus::NeedsReview, Some(why.into()))?;
+                let old = store::items(&tx.db, &turn.id)?;
+                for new in items {
+                    let old = old.iter().find(|i| i.native_id == new.native_id);
+                    let mut item = make_item(&turn.id, old, &new);
+                    // The last words before a crash may have reached only us.
+                    if let Some(old) = old
+                        && old.text.starts_with(&item.text)
+                    {
+                        item.text = old.text.clone();
+                    }
+                    if let (None, Some(output)) = (&item.output_file, new.output.filter(|o| !o.is_empty())) {
+                        let name = format!("{}.log", item.id);
+                        let mut file = OutputFile::create(&dir.join(&name))?;
+                        file.write(output.as_bytes())?;
+                        file.finish()?;
+                        item.output_file = Some(name);
+                    }
+                    tx.save_item(&turn.thread_id, &item)?;
                 }
-                Ok(())
+                tx.end_turn(&mut turn, status, error)
             })
             .await
+    }
+
+    /// The agent has no record of the prompt. Send it again if that is safe.
+    async fn lost_prompt(&mut self, mut turn: Turn, gone: bool, no_thread: bool, why: &str) -> Result<()> {
+        let why = why.to_owned();
+        let forget_thread = self
+            .store
+            .write(move |tx| {
+                let sql = "SELECT attempts, stopping,
+                             EXISTS (SELECT 1 FROM item WHERE turn_id = turn.id),
+                             EXISTS (SELECT 1 FROM turn o WHERE o.thread_id = turn.thread_id
+                                     AND o.id <> turn.id AND o.native_id IS NOT NULL)
+                           FROM turn WHERE id = ?1";
+                let (attempts, stopping, has_items, has_history): (i64, bool, bool, bool) =
+                    tx.db.query_row(sql, [&turn.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                let review = |problem: &str| Some(format!("{why}, and {problem}"));
+                let (status, error) = if !gone {
+                    (TurnStatus::NeedsReview, review("its agent may still be running"))
+                } else if has_items {
+                    (TurnStatus::NeedsReview, review("the agent did some work but has no record of it"))
+                } else if no_thread && has_history {
+                    (TurnStatus::NeedsReview, review("the agent has lost this thread's history"))
+                } else if stopping {
+                    (TurnStatus::Interrupted, None)
+                } else if attempts >= MAX_ATTEMPTS {
+                    (TurnStatus::NeedsReview, review("the prompt was already sent twice"))
+                } else {
+                    turn.native_id = None;
+                    turn.status = TurnStatus::Queued;
+                    tx.save_turn(&turn)?;
+                    if no_thread {
+                        // The agent never saved the thread, so start it afresh.
+                        tx.db
+                            .execute("UPDATE thread SET native_id = NULL WHERE id = ?1", [&turn.thread_id])?;
+                    }
+                    return Ok(no_thread);
+                };
+                tx.end_turn(&mut turn, status, error)?;
+                Ok(false)
+            })
+            .await?;
+        if forget_thread {
+            self.thread.native_id = None;
+        }
+        Ok(())
+    }
+
+    /// Ends what this thread's agents left running. Returns whether we know that nothing is left.
+    async fn stop_leftovers(&self, grace: Duration) -> Result<bool> {
+        let id = self.thread.id.clone();
+        let ids = self.store.read(move |db, _| store::processes(db, &id)).await?;
+        if ids.is_empty() {
+            // Nothing was recorded, so there may be something we do not know of.
+            return Ok(false);
+        }
+        let gone = process::stop_leftovers(ids.clone(), grace).await;
+        if gone {
+            let id = self.thread.id.clone();
+            self.store.write(move |tx| store::forget_processes(&tx.db, &id, &ids)).await?;
+        } else {
+            tracing::warn!("thread {}: some of the agent's processes could not be stopped", self.thread.id);
+        }
+        Ok(gone)
+    }
+
+    /// Notes what the agent has running, in the background, so it can be stopped if the agent dies.
+    fn record_processes(&mut self) {
+        let busy = |i: &Item| i.kind == ItemKind::Command && i.status == ItemStatus::InProgress;
+        self.record_at = self.items.values().any(busy).then(|| Instant::now() + RECORD_EVERY);
+        let Some(pid) = self.agent.as_ref().and_then(|a| a.pid) else { return };
+        let (store, id) = (self.store.clone(), self.thread.id.clone());
+        tokio::spawn(async move {
+            let ids = process::tree(pid as i32).await;
+            if let Err(e) = store.write(move |tx| store::add_processes(&tx.db, &id, &ids)).await {
+                tracing::warn!("could not record an agent's processes: {e:#}");
+            }
+        });
     }
 
     async fn on_request(&mut self, request: Request) -> Result<()> {
         match request {
             Request::Send { turn_id, prompt, reply } => {
+                crash_point("before save");
                 let turn = Turn {
                     id: turn_id,
                     thread_id: self.thread.id.clone(),
@@ -169,6 +321,7 @@ impl Actor {
                         Ok(turn)
                     })
                     .await;
+                crash_point("queued");
                 let _ = reply.send(saved);
                 self.next_turn().await
             }
@@ -198,10 +351,14 @@ impl Actor {
                         Ok(())
                     })
                     .await?;
-                if self.turn.is_none() {
+                let Some(id) = self.turn.as_ref().map(|t| t.id.clone()) else {
                     let _ = reply.send(Ok(()));
                     return Ok(());
-                }
+                };
+                // Saved, so that a crash now does not lead to the prompt being sent again.
+                self.store
+                    .write(move |tx| Ok(tx.db.execute("UPDATE turn SET stopping = 1 WHERE id = ?1", [id])?))
+                    .await?;
                 self.stopping.push(reply);
                 self.stop_requested = true;
                 self.tell(AgentCommand::Interrupt);
@@ -238,17 +395,26 @@ impl Actor {
                 if ready {
                     turn.status = TurnStatus::Starting;
                     tx.save_turn(&turn)?;
+                    tx.db.execute("UPDATE turn SET attempts = attempts + 1 WHERE id = ?1", [&turn.id])?;
                 }
                 Ok(Some(turn))
             })
             .await?;
         let Some(turn) = next else { return Ok(()) };
         if ready {
+            crash_point("starting");
             self.tell(AgentCommand::StartTurn { message_id: turn.id.clone(), text: turn.prompt.clone() });
             self.turn = Some(turn);
         } else if self.agent.is_none() {
             match codex::spawn(self.thread.clone(), self.config.codex.clone()) {
-                Ok(agent) => self.agent = Some(agent),
+                Ok(agent) => {
+                    // Known before any prompt is sent, so recovery can tell when it is gone.
+                    if let Some(pid) = agent.pid {
+                        let (id, ids) = (self.thread.id.clone(), process::tree(pid as i32).await);
+                        self.store.write(move |tx| store::add_processes(&tx.db, &id, &ids)).await?;
+                    }
+                    self.agent = Some(agent);
+                }
                 Err(e) => self.fail_queued(format!("{e:#}")).await?,
             }
         }
@@ -300,7 +466,12 @@ impl Actor {
                 let turn = turn.clone();
                 self.store.write(move |tx| tx.save_turn(&turn)).await
             }
-            AgentEvent::ItemStarted(item) => self.save_item(item).await,
+            AgentEvent::ItemStarted(item) => {
+                if item.kind == ItemKind::Command {
+                    self.record_at = Some(Instant::now() + RECORD_AFTER);
+                }
+                self.save_item(item).await
+            }
             AgentEvent::ItemCompleted(item) => self.save_item(item).await,
             AgentEvent::ApprovalRequested { key, kind, detail, reason } => {
                 let Some(turn) = &self.turn else { return Ok(()) };
@@ -332,12 +503,20 @@ impl Actor {
                 self.agent = None;
                 let was_ready = std::mem::take(&mut self.ready);
                 let error = error.unwrap_or_else(|| "the agent exited".into());
+                self.record_at = None;
                 if !was_ready {
+                    self.stop_leftovers(Duration::ZERO).await?;
                     return self.fail_queued(error).await;
                 }
-                let status =
-                    if self.stop_requested { TurnStatus::Interrupted } else { TurnStatus::NeedsReview };
-                self.end_turn(status, Some(error)).await?;
+                if self.stop_requested || self.turn.is_none() {
+                    self.stop_leftovers(Duration::ZERO).await?;
+                    self.end_turn(TurnStatus::Interrupted, Some(error)).await?;
+                } else {
+                    self.release_turn().await?;
+                    self.settle(&error, Duration::ZERO).await?;
+                    // A stop may have come in meanwhile.
+                    self.clear_turn();
+                }
                 self.next_turn().await
             }
         }
@@ -345,18 +524,7 @@ impl Actor {
 
     async fn save_item(&mut self, new: AgentItem) -> Result<()> {
         let Some(turn) = &self.turn else { return Ok(()) };
-        let old = self.items.get(&new.native_id);
-        let mut item = Item {
-            id: old.map_or_else(new_id, |i| i.id.clone()),
-            turn_id: turn.id.clone(),
-            native_id: new.native_id.clone(),
-            kind: new.kind,
-            status: new.status,
-            title: new.title,
-            text: new.text.unwrap_or_default(),
-            exit_code: new.exit_code,
-            output_file: old.and_then(|i| i.output_file.clone()),
-        };
+        let mut item = make_item(&turn.id, self.items.get(&new.native_id), &new);
         // Output that was not streamed comes with the finished item.
         if item.output_file.is_none()
             && let Some(output) = new.output.filter(|o| !o.is_empty())
@@ -433,25 +601,35 @@ impl Actor {
             .await
     }
 
-    async fn end_turn(&mut self, status: TurnStatus, error: Option<String>) -> Result<()> {
+    /// Lets go of the current turn without deciding how it ended.
+    async fn release_turn(&mut self) -> Result<Option<Turn>> {
         self.flush().await?;
-        if let Some(mut turn) = self.turn.take() {
-            let outputs = self.outputs.clone();
-            self.store
-                .write(move |tx| {
-                    for (_, file) in outputs.lock().unwrap().drain() {
-                        file.finish()?;
-                    }
-                    tx.end_turn(&mut turn, status, error)
-                })
-                .await?;
-        }
+        let outputs = self.outputs.clone();
+        self.store
+            .write(move |_| {
+                for (_, file) in outputs.lock().unwrap().drain() {
+                    file.finish()?;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(self.turn.take())
+    }
+
+    fn clear_turn(&mut self) {
         self.items.clear();
         self.approvals.clear();
         self.stop_requested = false;
         for reply in self.stopping.drain(..) {
             let _ = reply.send(Ok(()));
         }
+    }
+
+    async fn end_turn(&mut self, status: TurnStatus, error: Option<String>) -> Result<()> {
+        if let Some(turn) = self.release_turn().await? {
+            self.finish(turn, status, error).await?;
+        }
+        self.clear_turn();
         Ok(())
     }
 
@@ -466,7 +644,26 @@ impl Actor {
                     break;
                 }
             }
+            self.record_at = None;
+            if let Err(e) = self.stop_leftovers(Duration::ZERO).await {
+                tracing::warn!("thread {}: {e:#}", self.thread.id);
+            }
         }
+    }
+}
+
+/// Our record of an agent's item, keeping what an earlier version of it already had.
+fn make_item(turn_id: &str, old: Option<&Item>, new: &AgentItem) -> Item {
+    Item {
+        id: old.map_or_else(new_id, |i| i.id.clone()),
+        turn_id: turn_id.to_owned(),
+        native_id: new.native_id.clone(),
+        kind: new.kind,
+        status: new.status,
+        title: new.title.clone(),
+        text: new.text.clone().unwrap_or_default(),
+        exit_code: new.exit_code,
+        output_file: old.and_then(|i| i.output_file.clone()),
     }
 }
 

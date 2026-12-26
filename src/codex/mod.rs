@@ -3,4 +3,4 @@
 pub mod protocol;
 mod session;
 
-pub use session::{SessionConfig, spawn};
+pub use session::{SessionConfig, find_prompt, spawn};

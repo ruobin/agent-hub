@@ -4,7 +4,7 @@ use agent_hub::api;
 use agent_hub::client::Client;
 use agent_hub::hub::{Config, Hub};
 use agent_hub::model::*;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -34,6 +34,13 @@ enum Command {
         /// Return at once instead of following the answer
         #[arg(long)]
         detach: bool,
+        /// Also show what commands print
+        #[arg(long)]
+        output: bool,
+    },
+    /// Send a thread's last prompt again, if it did not complete
+    Retry {
+        thread: String,
         /// Also show what commands print
         #[arg(long)]
         output: bool,
@@ -129,6 +136,20 @@ async fn run(command: Command) -> Result<ExitCode> {
             if !detach {
                 return view.follow(&mut hub, Some(&turn_id)).await;
             }
+        }
+        Command::Retry { thread, output } => {
+            let thread_id = find(&mut hub, "thread", &thread).await?;
+            let snap: Snapshot = hub.call("thread.watch", json!({ "thread_id": thread_id })).await?;
+            let last = snap.turns.last().context("this thread has no prompts yet")?;
+            if !last.status.is_over() || last.status == TurnStatus::Completed {
+                bail!("the last prompt is {}, so there is nothing to retry", last.status.as_str());
+            }
+            let turn_id = new_id();
+            let request = json!({ "thread_id": thread_id, "turn_id": turn_id, "prompt": last.prompt });
+            let mut view = View { output, ..View::default() };
+            view.skip(&snap);
+            let _: Turn = hub.call("turn.send", request).await?;
+            return view.follow(&mut hub, Some(&turn_id)).await;
         }
         Command::Watch { thread, output } => {
             let thread_id = find(&mut hub, "thread", &thread).await?;
@@ -263,7 +284,7 @@ impl View {
                 Event::Approval { approval } => self.approval(&approval),
                 Event::Lagged => {
                     self.line();
-                    anyhow::bail!("fell behind the daemon; run `hub watch` to catch up");
+                    bail!("fell behind the daemon; run `hub watch` to catch up");
                 }
             }
         }
@@ -338,6 +359,9 @@ impl View {
         self.line();
         if turn.status != TurnStatus::Completed {
             println!("[turn {}]", turn.status.as_str());
+            if turn.status == TurnStatus::NeedsReview {
+                println!("  check the folder, then: hub retry {}", &turn.thread_id[..8]);
+            }
         }
         if let Some(e) = &turn.error {
             println!("  {}", clean(e));
