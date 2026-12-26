@@ -13,3 +13,4 @@ pub mod output;
 pub mod process;
 pub mod providers;
 pub mod store;
+pub mod worktree;

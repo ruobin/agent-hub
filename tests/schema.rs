@@ -50,6 +50,7 @@ fn requests_match_the_schema() {
                 effort: None,
                 access,
                 native_id,
+                worktree: None,
             };
             let (_, p) = open_thread(&t);
             check(file, &p);

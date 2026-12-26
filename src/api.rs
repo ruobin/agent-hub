@@ -125,7 +125,7 @@ fn params<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).context("bad parameters")
 }
 
-async fn dispatch(hub: &Hub, method: &str, p: Value) -> Result<Value> {
+async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Send {
         thread_id: String,
@@ -135,6 +135,16 @@ async fn dispatch(hub: &Hub, method: &str, p: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct ThreadId {
         thread_id: String,
+    }
+    #[derive(Deserialize)]
+    struct InWorktree {
+        thread: Thread,
+        branch: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct RemoveWorktree {
+        thread_id: String,
+        ignored: bool,
     }
     #[derive(Deserialize)]
     struct Answer {
@@ -148,6 +158,14 @@ async fn dispatch(hub: &Hub, method: &str, p: Value) -> Result<Value> {
     }
     Ok(match method {
         "thread.new" => json!(hub.new_thread(params(p)?).await?),
+        "thread.new_in_worktree" => {
+            let p: InWorktree = params(p)?;
+            json!(hub.new_thread_in_worktree(p.thread, p.branch).await?)
+        }
+        "thread.remove_worktree" => {
+            let p: RemoveWorktree = params(p)?;
+            json!(hub.remove_worktree(&p.thread_id, p.ignored).await?)
+        }
         "thread.list" => json!(hub.store.read(|db, _| store::list(db)).await?),
         "thread.stop" => json!(hub.stop(&params::<ThreadId>(p)?.thread_id).await?),
         "turn.send" => {

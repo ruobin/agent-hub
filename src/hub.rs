@@ -4,8 +4,10 @@ use crate::actor::{self, Reply, Request};
 use crate::claude::ClaudeConfig;
 use crate::codex::SessionConfig;
 use crate::model::*;
+use crate::process::crash_point;
 use crate::providers::Providers;
 use crate::store::{self, Store};
+use crate::worktree;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -55,6 +57,10 @@ impl Config {
         })
     }
 
+    pub fn worktree_dir(&self) -> PathBuf {
+        self.home.join("worktrees")
+    }
+
     pub fn output_dir(&self) -> PathBuf {
         self.home.join("output")
     }
@@ -76,8 +82,11 @@ fn private_dir(path: &Path) -> Result<()> {
 }
 
 impl Hub {
-    pub async fn open(config: Config) -> Result<Arc<Self>> {
+    pub async fn open(mut config: Config) -> Result<Arc<Self>> {
         private_dir(&config.home).with_context(|| format!("cannot use {}", config.home.display()))?;
+        // Git reports real paths.
+        config.home = config.home.canonicalize()?;
+        private_dir(&config.worktree_dir())?;
         private_dir(&config.output_dir())?;
         let lock = std::fs::File::create(config.home.join("lock"))?;
         // A process being started holds a copy of the lock for a moment, so give it time to let go.
@@ -100,6 +109,7 @@ impl Hub {
             actors: Mutex::default(),
             _lock: lock,
         });
+        hub.warn_about_lost_worktrees().await?;
         // Actors settle what an earlier run left open, and send prompts that never went out.
         for id in hub.store.read(|db, _| store::threads_with_open_turns(db)).await? {
             hub.actor(&id).await?;
@@ -134,6 +144,50 @@ impl Hub {
         let stopped = || anyhow!("the thread stopped; see the daemon's log");
         self.actor(thread_id).await?.send(request(tx)).await.map_err(|_| stopped())?;
         rx.await.map_err(|_| stopped())?
+    }
+
+    /// A crash between making a worktree and saving its thread leaves one that nobody uses.
+    async fn warn_about_lost_worktrees(&self) -> Result<()> {
+        let threads = self.store.read(|db, _| store::list(db)).await?;
+        let paths: Vec<_> = threads.into_iter().filter_map(|t| t.thread.worktree).map(|w| w.path).collect();
+        for dir in std::fs::read_dir(self.config.worktree_dir())? {
+            let dir = dir?.path();
+            if !paths.iter().any(|p| Path::new(p).starts_with(&dir)) {
+                tracing::warn!("no thread uses {}; remove it with `git worktree remove`", dir.display());
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a thread in a new worktree of the repository around its folder.
+    pub async fn new_thread_in_worktree(
+        self: &Arc<Self>,
+        mut thread: Thread,
+        branch: Option<String>,
+    ) -> Result<Thread> {
+        // A client that leaves must not interrupt this halfway.
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let short = thread.id.get(..8).context("the thread's ID is too short")?;
+            let parent = hub.config.worktree_dir().join(short);
+            let branch = branch.unwrap_or_else(|| format!("hub/{short}"));
+            let cwd = Path::new(&thread.cwd).canonicalize().context("cannot find the folder")?;
+            let (made, cwd) = worktree::add(&cwd, &parent, &branch).await?;
+            crash_point("worktree made");
+            (thread.worktree, thread.cwd) = (Some(made.clone()), cwd);
+            let saved = hub.new_thread(thread).await;
+            if saved.is_err() {
+                // Nothing has used it yet. Its branch stays, as always.
+                worktree::remove(&made, false).await?;
+            }
+            saved
+        })
+        .await?
+    }
+
+    /// Deletes the folder of a thread's worktree, unless that would lose something. Keeps the branch.
+    pub async fn remove_worktree(&self, thread_id: &str, ignored: bool) -> Result<Worktree> {
+        self.ask(thread_id, |reply| Request::RemoveWorktree { ignored, reply }).await
     }
 
     pub async fn new_thread(&self, thread: Thread) -> Result<Thread> {

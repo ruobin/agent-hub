@@ -90,6 +90,17 @@ pub struct Thread {
     pub access: Access,
     /// The provider's own ID, once it has one.
     pub native_id: Option<String>,
+    /// Set if we made a worktree for this thread. `cwd` is then inside it.
+    #[serde(default)]
+    pub worktree: Option<Worktree>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    /// The `.git` folder it belongs to.
+    pub repo: String,
+    pub path: String,
+    pub branch: String,
 }
 
 /// One prompt and what came of it. The ID also identifies the prompt to the agent.

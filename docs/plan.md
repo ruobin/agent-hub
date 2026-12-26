@@ -153,5 +153,5 @@ streaming. SQLite writes whole 4 KB pages, so slow text cannot get near 5 withou
    `agent-client-protocol` crate.
 5. **Delegation.** An MCP server with `delegate_task`, `thread_read` and `thread_wait`, with
    limits on depth and on how many agents run at once.
-6. **Git worktrees,** so agents working in one repository don't overwrite each other.
+6. **Git worktrees (done 2026-12-27).** See [worktrees.md](worktrees.md).
 7. **GPUI app,** a window fed by a local WebSocket, as in `gpui-trading-desk`.

@@ -21,6 +21,7 @@ alias hub="$PWD/target/release/hub"
 hub daemon                              # leave running in its own terminal
 
 hub new --cwd ~/some/project            # prints a thread ID; add --provider claude for Claude
+hub new --cwd ~/some/project --worktree # the same, in a folder and branch of its own
 hub send 3f2a "Explain this project"    # the first few characters of an ID are enough
 hub watch 3f2a                          # recent turns, then live
 hub approve 91bc                        # or --deny, or --session
@@ -53,5 +54,6 @@ a few small prompts.
 | [docs/recovery.md](docs/recovery.md) | What happens to a turn when something crashes |
 | [docs/codex.md](docs/codex.md) | How the Codex adapter talks to `codex app-server` |
 | [docs/claude.md](docs/claude.md) | How the Claude adapter drives `claude`, and what your settings change |
+| [docs/worktrees.md](docs/worktrees.md) | Giving each thread its own copy of a repository |
 | [docs/plan.md](docs/plan.md) | Build order, experiment results, and the go/no-go test |
 | `experiments/` | The scripts behind those results |

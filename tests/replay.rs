@@ -117,6 +117,7 @@ async fn new_thread(hub: &Hub, cwd: &std::path::Path) -> String {
         effort: None,
         access: Access::Workspace,
         native_id: None,
+        worktree: None,
     };
     hub.new_thread(thread).await.unwrap().id
 }

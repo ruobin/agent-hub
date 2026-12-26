@@ -8,7 +8,9 @@ or silently repeat work after a crash.
 **In the first version:** Codex threads, streaming output, approvals, stop, resume,
 crash recovery, and a command-line client.
 
-**Later:** Claude, ACP agents, delegation between agents, Git worktrees, a GPUI app.
+**Added since:** Claude and Git worktrees.
+
+**Later:** ACP agents, delegation between agents, a GPUI app.
 
 **Not planned:** mobile apps, a relay for remote access, pull request tools, a browser
 UI, Windows. Leaving these out is what keeps the project small.

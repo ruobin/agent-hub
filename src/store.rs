@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Each entry takes the database one version further. Never change one that has shipped.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
@@ -54,6 +54,8 @@ ALTER TABLE process RENAME TO agent_process;
     // Only unfinished items have chunks, so the table stays small, and an index doubled the writes.
     "DROP INDEX chunk_by_item;",
     "ALTER TABLE thread ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex';",
+    // Where the thread's own worktree is, as JSON.
+    "ALTER TABLE thread ADD COLUMN worktree TEXT;",
 ];
 
 /// Streamed text is shown at once, but may wait this long to be saved.
@@ -284,7 +286,7 @@ impl Tx<'_> {
     }
 }
 
-const THREAD: &str = "SELECT id, cwd, model, effort, access, native_id, provider FROM thread";
+const THREAD: &str = "SELECT id, cwd, model, effort, access, native_id, provider, worktree FROM thread";
 const TURN: &str = "SELECT id, thread_id, prompt, status, native_id, error FROM turn";
 const APPROVAL: &str = "SELECT id, turn_id, kind, detail, reason, status, decision FROM approval";
 
@@ -297,6 +299,9 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         access: r.get(4)?,
         native_id: r.get(5)?,
         provider: r.get(6)?,
+        worktree: r.get::<_, Option<String>>(7)?.map(|w| serde_json::from_str(&w)).transpose().map_err(
+            |e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, e.into()),
+        )?,
     })
 }
 
@@ -324,9 +329,10 @@ fn approval_row(r: &Row) -> rusqlite::Result<Approval> {
 }
 
 pub fn add_thread(db: &Connection, t: &Thread) -> Result<()> {
+    let worktree = t.worktree.as_ref().map(serde_json::to_string).transpose()?;
     db.execute(
-        "INSERT INTO thread (id, cwd, model, effort, access, provider) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![t.id, t.cwd, t.model, t.effort, t.access, t.provider],
+        "INSERT INTO thread (id, cwd, model, effort, access, provider, worktree) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![t.id, t.cwd, t.model, t.effort, t.access, t.provider, worktree],
     )?;
     Ok(())
 }
@@ -353,6 +359,14 @@ pub fn abandoned_turns(db: &Connection, thread_id: &str) -> Result<Vec<Turn>> {
 pub fn threads_with_open_turns(db: &Connection) -> Result<Vec<String>> {
     let sql = "SELECT DISTINCT thread_id FROM turn WHERE status IN ('queued', 'starting', 'running')";
     Ok(db.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Another thread at work in this folder or below it.
+pub fn busy_in(db: &Connection, path: &str, except: &str) -> Result<Option<String>> {
+    let sql = "SELECT thread.id FROM thread JOIN turn ON turn.thread_id = thread.id
+               WHERE turn.status IN ('queued', 'starting', 'running') AND thread.id <> ?2
+                 AND (cwd = ?1 OR substr(cwd, 1, length(?1) + 1) = ?1 || '/') LIMIT 1";
+    Ok(db.query_row(sql, [path, except], |r| r.get(0)).optional()?)
 }
 
 /// Agent processes, and what they started, that may still be running.

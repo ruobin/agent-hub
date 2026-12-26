@@ -7,6 +7,7 @@ use crate::output::OutputFile;
 use crate::process::crash_point;
 use crate::providers::Providers;
 use crate::store::{self, Store};
+use crate::worktree;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,10 @@ pub enum Request {
     /// Replies once the current turn and its commands have stopped.
     Stop {
         reply: Reply<()>,
+    },
+    RemoveWorktree {
+        ignored: bool,
+        reply: Reply<Worktree>,
     },
     Shutdown {
         done: oneshot::Sender<()>,
@@ -268,6 +273,14 @@ impl Actor {
         match request {
             Request::Send { turn_id, prompt, reply } => {
                 crash_point("before save");
+                if !std::path::Path::new(&self.thread.cwd).is_dir() {
+                    let mut why = format!("the thread's folder is gone: {}", self.thread.cwd);
+                    if let Some(w) = &self.thread.worktree {
+                        why = format!("{why}. Its commits are on branch {}", w.branch);
+                    }
+                    let _ = reply.send(Err(anyhow!(why)));
+                    return Ok(());
+                }
                 let turn = Turn {
                     id: turn_id,
                     thread_id: self.thread.id.clone(),
@@ -333,8 +346,31 @@ impl Actor {
                 self.tell(AgentCommand::Interrupt);
                 Ok(())
             }
+            Request::RemoveWorktree { ignored, reply } => {
+                let _ = reply.send(self.remove_worktree(ignored).await);
+                Ok(())
+            }
             Request::Shutdown { .. } => unreachable!("handled by the main loop"),
         }
+    }
+
+    /// The caller's requests wait meanwhile, so no prompt can start in a folder that is going away.
+    async fn remove_worktree(&mut self, ignored: bool) -> Result<Worktree> {
+        let Some(w) = self.thread.worktree.clone() else { bail!("this thread has no worktree of its own") };
+        let (id, path) = (self.thread.id.clone(), w.path.clone());
+        if self.turn.is_some()
+            || !self.store.read(move |db, _| store::queued_turns(db, &id)).await?.is_empty()
+        {
+            bail!("the thread is working; stop it first");
+        }
+        let id = self.thread.id.clone();
+        if let Some(other) = self.store.read(move |db, _| store::busy_in(db, &path, &id)).await? {
+            bail!("thread {} is working in this folder; stop it first", &other[..8]);
+        }
+        // The agent may still have something running there.
+        self.close_agent().await;
+        worktree::remove(&w, ignored).await?;
+        Ok(w)
     }
 
     /// Never waits, because the agent may be waiting for us. A full queue means it is stuck,

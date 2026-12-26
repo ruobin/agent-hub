@@ -64,6 +64,13 @@ enum Command {
     },
     /// Stop a thread's turn, its commands, and its waiting prompts
     Stop { thread: String },
+    /// Delete the folder of a thread's worktree, if nothing would be lost. Its branch stays
+    RemoveWorktree {
+        thread: String,
+        /// Also delete files that git ignores, such as builds and .env files
+        #[arg(long)]
+        ignored: bool,
+    },
     /// List threads
     List,
 }
@@ -86,6 +93,12 @@ struct New {
     /// Never ask, and do not limit what commands can touch
     #[arg(long)]
     full_access: bool,
+    /// Work in a new folder and branch, made from the last commit
+    #[arg(long)]
+    worktree: bool,
+    /// Name the new branch, instead of hub/<ID>
+    #[arg(long, requires = "worktree")]
+    branch: Option<String>,
 }
 
 fn provider(name: &str) -> Result<Provider, String> {
@@ -129,9 +142,23 @@ async fn run(command: Command) -> Result<ExitCode> {
                     _ => Access::Workspace,
                 },
                 native_id: None,
+                worktree: None,
             };
-            let thread: Thread = hub.call("thread.new", json!(thread)).await?;
+            let thread: Thread = if new.worktree {
+                let request = json!({ "thread": thread, "branch": new.branch });
+                hub.call("thread.new_in_worktree", request).await?
+            } else {
+                hub.call("thread.new", json!(thread)).await?
+            };
+            // Only the ID goes to stdout, for scripts.
             println!("{}", thread.id);
+            if let Some(w) = &thread.worktree {
+                eprintln!("branch {} in {}", clean(&w.branch), clean(&w.path));
+                let left_out = agent_hub::worktree::uncommitted(&cwd).await?;
+                if left_out > 0 {
+                    eprintln!("note: {left_out} uncommitted changes in {} are not in it", cwd.display());
+                }
+            }
         }
         Command::Send { thread, prompt, detach, output } => {
             let thread_id = find(&mut hub, "thread", &thread).await?;
@@ -182,6 +209,12 @@ async fn run(command: Command) -> Result<ExitCode> {
         Command::Stop { thread } => {
             let id = find(&mut hub, "thread", &thread).await?;
             let _: Value = hub.call("thread.stop", json!({ "thread_id": id })).await?;
+        }
+        Command::RemoveWorktree { thread, ignored } => {
+            let id = find(&mut hub, "thread", &thread).await?;
+            let request = json!({ "thread_id": id, "ignored": ignored });
+            let w: Worktree = hub.call("thread.remove_worktree", request).await?;
+            println!("removed {}; branch {} is still there", clean(&w.path), clean(&w.branch));
         }
         Command::List => {
             let threads: Vec<ThreadSummary> = hub.call("thread.list", json!({})).await?;

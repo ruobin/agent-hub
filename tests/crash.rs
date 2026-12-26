@@ -77,6 +77,7 @@ impl Crash {
             effort: None,
             access: Access::Workspace,
             native_id: None,
+            worktree: None,
         };
         self.client().await.call::<Thread>("thread.new", json!(thread)).await.unwrap().id
     }
@@ -541,4 +542,154 @@ async fn servers_that_claude_started_do_not_outlive_it() {
     for line in servers {
         assert!(!running(line.split_once(' ').unwrap().1.parse().unwrap()), "a server survived");
     }
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null"];
+    let out = Command::new("git").current_dir(dir).args(who).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// A repository with one commit and a hook, which must not run.
+fn repo(c: &Crash) -> PathBuf {
+    let dir = c.dir.path().join("my repo");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    git(&dir, &["init", "-q"]);
+    std::fs::write(dir.join("sub/a"), "one\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), ".env\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "one"]);
+    let hook = dir.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", c.dir.path().join("hook-ran").display()))
+        .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    dir
+}
+
+impl Crash {
+    async fn worktree(&mut self, cwd: &std::path::Path, branch: Option<&str>) -> anyhow::Result<Thread> {
+        let thread = json!({ "id": new_id(), "provider": self.provider, "cwd": cwd, "access": "workspace" });
+        let p = json!({ "thread": thread, "branch": branch });
+        self.client().await.call("thread.new_in_worktree", p).await
+    }
+
+    async fn remove(&mut self, thread: &str, ignored: bool) -> Result<Worktree, String> {
+        let p = json!({ "thread_id": thread, "ignored": ignored });
+        self.client().await.call("thread.remove_worktree", p).await.map_err(|e| e.to_string())
+    }
+}
+
+#[tokio::test]
+async fn threads_in_worktrees_do_not_see_each_others_changes() {
+    let mut c = Crash::new(Provider::Claude, "finish", "").await;
+    let repo = repo(&c);
+    std::fs::write(repo.join("sub/a"), "not committed\n").unwrap();
+    let mut made = vec![];
+    for _ in 0..4 {
+        made.push(c.worktree(&repo.join("sub"), None).await.unwrap());
+    }
+    for (i, t) in made.iter().enumerate() {
+        let w = t.worktree.as_ref().unwrap();
+        assert_eq!(w.branch, format!("hub/{}", &t.id[..8]));
+        assert_eq!(t.cwd, format!("{}/sub", w.path));
+        let file = PathBuf::from(&t.cwd).join("a");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        std::fs::write(file, i.to_string()).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(repo.join("sub/a")).unwrap(), "not committed\n");
+    assert!(!c.dir.path().join("hook-ran").exists());
+    // The thread keeps its worktree after a restart, and its agent starts there.
+    c.crash();
+    c.thread = made[0].id.clone();
+    c.send(&new_id()).await.unwrap();
+    assert_eq!(c.over(TurnStatus::Completed).await.thread.worktree, made[0].worktree);
+}
+
+#[tokio::test]
+async fn a_worktree_that_cannot_be_made_leaves_nothing_behind() {
+    let mut c = Crash::new(Provider::Codex, "finish", "").await;
+    let repo = repo(&c);
+    std::fs::create_dir(repo.join("new")).unwrap();
+    git(&repo, &["branch", "taken"]);
+    let plain = c.dir.path().join("plain");
+    let empty = c.dir.path().join("empty");
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::create_dir(&empty).unwrap();
+    git(&empty, &["init", "-q"]);
+    for (cwd, branch, why) in [
+        (&repo, Some("taken"), "already exists"),
+        (&repo, Some("not a name"), "not a valid branch name"),
+        (&repo.join("new"), None, "not in the last commit"),
+        (&plain, None, "not a git repository"),
+        (&empty, None, "no commits yet"),
+    ] {
+        let e = c.worktree(cwd, branch).await.unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+    let left = std::fs::read_dir(c.dir.path().join("home/worktrees")).unwrap().count();
+    let threads: Vec<ThreadSummary> = c.client().await.call("thread.list", json!({})).await.unwrap();
+    assert_eq!((left, threads.len()), (0, 1));
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[tokio::test]
+async fn removing_a_worktree_never_loses_work() {
+    let mut c = Crash::new(Provider::Claude, "finish", "").await;
+    let repo = repo(&c);
+    let first = c.thread.clone();
+    assert!(c.remove(&first, false).await.unwrap_err().contains("no worktree of its own"));
+    let t = c.worktree(&repo, None).await.unwrap();
+    let w = t.worktree.clone().unwrap();
+    let dir = PathBuf::from(&w.path);
+
+    std::fs::write(dir.join("new"), "x").unwrap();
+    assert!(c.remove(&t.id, true).await.unwrap_err().contains("uncommitted changes"));
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "two"]);
+    std::fs::write(dir.join(".env"), "x").unwrap();
+    let e = c.remove(&t.id, false).await.unwrap_err();
+    assert!(e.contains("--ignored") && e.contains(".env"), "{e}");
+    git(&dir, &["checkout", "-q", "--detach"]);
+    git(&dir, &["commit", "-q", "--allow-empty", "-m", "three"]);
+    assert!(c.remove(&t.id, true).await.unwrap_err().contains("on no branch"));
+    git(&dir, &["checkout", "-q", &w.branch]);
+
+    // Nor while anyone works there.
+    c.mode("stop halfway");
+    c.thread = t.id.clone();
+    c.send(&new_id()).await.unwrap();
+    c.until("text", |s| !s.items.is_empty()).await;
+    assert!(c.remove(&t.id, true).await.unwrap_err().contains("stop it first"));
+    c.stop().await;
+    let guest = json!({ "id": new_id(), "provider": "claude", "cwd": w.path, "access": "workspace" });
+    c.thread = c.client().await.call::<Thread>("thread.new", guest).await.unwrap().id;
+    c.send(&new_id()).await.unwrap();
+    c.until("text", |s| !s.items.is_empty()).await;
+    assert!(c.remove(&t.id, true).await.unwrap_err().contains("is working in this folder"));
+    c.stop().await;
+
+    assert!(dir.join(".env").exists());
+    assert_eq!(c.remove(&t.id, true).await.unwrap(), w);
+    assert!(!dir.parent().unwrap().exists());
+    assert_eq!(git(&repo, &["log", "-1", "--format=%s", &w.branch]), "two");
+    c.thread = t.id;
+    let e = c.send(&new_id()).await.unwrap_err().to_string();
+    assert!(e.contains("folder is gone") && e.contains(&w.branch), "{e}");
+}
+
+#[tokio::test]
+async fn a_worktree_left_by_a_crash_is_reported() {
+    let mut c = Crash::new(Provider::Codex, "finish", "").await;
+    let repo = repo(&c);
+    c.daemon.kill().unwrap();
+    c.daemon.wait().unwrap();
+    std::fs::remove_file(c.address()).unwrap();
+    c.daemon = start(c.dir.path(), "worktree made");
+    assert!(c.worktree(&repo, None).await.is_err());
+    c.restart();
+    let threads: Vec<ThreadSummary> = c.client().await.call("thread.list", json!({})).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert!(c.log("log").iter().any(|l| l.contains("no thread uses")));
 }
