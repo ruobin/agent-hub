@@ -148,8 +148,7 @@ streaming. SQLite writes whole 4 KB pages, so slow text cannot get near 5 withou
 
 ## Later
 
-3. **Claude.** The experiments are done, and approvals work without an MCP server of our own. See
-   [claude.md](claude.md). First give each thread a provider, since the core now calls Codex directly.
+3. **Claude (done 2026-12-27).** See [claude.md](claude.md).
 4. **ACP.** One adapter for several agents, such as Kiro and fx, using the
    `agent-client-protocol` crate.
 5. **Delegation.** An MCP server with `delegate_task`, `thread_read` and `thread_wait`, with

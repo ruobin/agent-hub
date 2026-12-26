@@ -1,7 +1,7 @@
 //! Checks what we send to Codex against its published schema.
 
 use agent_hub::codex::protocol::*;
-use agent_hub::model::{Access, Decision, Thread};
+use agent_hub::model::{Access, Decision, Provider, Thread};
 use serde_json::Value;
 
 fn check(file: &str, sent: &Value) {
@@ -44,6 +44,7 @@ fn requests_match_the_schema() {
         for (native_id, file) in [(None, "ThreadStartParams"), (Some("t".to_owned()), "ThreadResumeParams")] {
             let t = Thread {
                 id: "x".into(),
+                provider: Provider::Codex,
                 cwd: "/tmp".into(),
                 model: Some("m".into()),
                 effort: None,

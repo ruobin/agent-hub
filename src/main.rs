@@ -73,6 +73,9 @@ struct New {
     /// The folder the agent works in
     #[arg(long, default_value = ".")]
     cwd: PathBuf,
+    /// Which agent runs the thread: codex or claude
+    #[arg(long, default_value = "codex", value_parser = provider)]
+    provider: Provider,
     #[arg(long)]
     model: Option<String>,
     #[arg(long)]
@@ -83,6 +86,13 @@ struct New {
     /// Never ask, and do not limit what commands can touch
     #[arg(long)]
     full_access: bool,
+}
+
+fn provider(name: &str) -> Result<Provider, String> {
+    [Provider::Codex, Provider::Claude]
+        .into_iter()
+        .find(|p| p.as_str() == name)
+        .ok_or_else(|| "use codex or claude".into())
 }
 
 #[tokio::main]
@@ -109,6 +119,7 @@ async fn run(command: Command) -> Result<ExitCode> {
                 .with_context(|| format!("cannot find {}", new.cwd.display()))?;
             let thread = Thread {
                 id: new_id(),
+                provider: new.provider,
                 cwd: cwd.to_str().context("the folder's name is not valid text")?.to_owned(),
                 model: new.model,
                 effort: new.effort,
@@ -182,7 +193,13 @@ async fn run(command: Command) -> Result<ExitCode> {
                 };
                 let prompt = t.last_turn.map(|t| t.prompt).unwrap_or_default();
                 let first: String = prompt.lines().next().unwrap_or_default().chars().take(50).collect();
-                println!("{}  {status:14}  {}  {}", &t.thread.id[..8], clean(&t.thread.cwd), clean(&first));
+                println!(
+                    "{}  {:6}  {status:14}  {}  {}",
+                    &t.thread.id[..8],
+                    t.thread.provider.as_str(),
+                    clean(&t.thread.cwd),
+                    clean(&first)
+                );
             }
         }
     }

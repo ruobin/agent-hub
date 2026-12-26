@@ -18,28 +18,37 @@ pub struct ProcessId {
     pub started: String,
 }
 
-/// Every process: its parent and start time. `None` if `ps` fails, which must not look like "none".
-async fn table() -> Option<HashMap<i32, (i32, String)>> {
+struct Row {
+    parent: i32,
+    group: i32,
+    started: String,
+}
+
+type Table = HashMap<i32, Row>;
+
+/// Every process. `None` if `ps` fails, which must not look like "none".
+async fn table() -> Option<Table> {
     let mut ps = Command::new("/bin/ps");
-    ps.args(["-axo", "pid=,ppid=,stat=,lstart="]).env("LC_ALL", "C");
+    ps.args(["-axo", "pid=,ppid=,pgid=,stat=,lstart="]).env("LC_ALL", "C");
     let out = ps.output().await.ok().filter(|o| o.status.success())?;
     let mut all = HashMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut f = line.split_whitespace();
-        let (Some(pid), Some(parent), Some(stat)) = (f.next(), f.next(), f.next()) else { continue };
+        let mut number = || f.next()?.parse().ok();
+        let (Some(pid), Some(parent), Some(group)) = (number(), number(), number()) else { continue };
         // A zombie has already ended.
-        if let (Ok(pid), Ok(parent), false) = (pid.parse(), parent.parse(), stat.starts_with('Z')) {
-            all.insert(pid, (parent, f.collect::<Vec<_>>().join(" ")));
+        if f.next().is_some_and(|stat| !stat.starts_with('Z')) {
+            all.insert(pid, Row { parent, group, started: f.collect::<Vec<_>>().join(" ") });
         }
     }
     Some(all).filter(|a| !a.is_empty())
 }
 
 /// `roots` and everything below them.
-fn with_descendants(table: &HashMap<i32, (i32, String)>, roots: Vec<i32>) -> Vec<ProcessId> {
+fn with_descendants(table: &Table, roots: Vec<i32>) -> Vec<ProcessId> {
     let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-    for (pid, (parent, _)) in table {
-        children.entry(*parent).or_default().push(*pid);
+    for (pid, row) in table {
+        children.entry(row.parent).or_default().push(*pid);
     }
     let mut found = roots;
     let mut i = 0;
@@ -51,16 +60,19 @@ fn with_descendants(table: &HashMap<i32, (i32, String)>, roots: Vec<i32>) -> Vec
         }
         i += 1;
     }
-    let id = |pid: &i32| Some(ProcessId { pid: *pid, started: table.get(pid)?.1.clone() });
+    let id = |pid: &i32| Some(ProcessId { pid: *pid, started: table.get(pid)?.started.clone() });
     found.iter().filter_map(id).collect()
 }
 
-/// Those of `known` that still run, and everything below `root` now. `None` if `ps` fails.
-pub async fn refresh(root: i32, known: &[ProcessId]) -> Option<Vec<ProcessId>> {
+/// Those of `known` that still run, and everything below the agent or in its group now. `None` if `ps`
+/// fails. Works just after the agent's end too, since a group keeps its number while anyone is in it.
+pub async fn refresh(agent: i32, known: &[ProcessId]) -> Option<Vec<ProcessId>> {
     let table = table().await?;
-    let mut ids = with_descendants(&table, vec![root]);
+    let mut roots = vec![agent];
+    roots.extend(table.iter().filter(|(pid, row)| row.group == agent && **pid != agent).map(|(pid, _)| *pid));
+    let mut ids = with_descendants(&table, roots);
     for p in known {
-        if table.get(&p.pid).is_some_and(|(_, started)| *started == p.started) && !ids.contains(p) {
+        if table.get(&p.pid).is_some_and(|row| row.started == p.started) && !ids.contains(p) {
             ids.push(p.clone());
         }
     }
@@ -72,8 +84,11 @@ pub async fn tree(root: i32) -> Vec<ProcessId> {
     table().await.map(|t| with_descendants(&t, vec![root])).unwrap_or_default()
 }
 
-fn alive(table: &HashMap<i32, (i32, String)>, ids: &[ProcessId]) -> Vec<i32> {
-    ids.iter().filter(|p| table.get(&p.pid).is_some_and(|(_, s)| *s == p.started)).map(|p| p.pid).collect()
+fn alive(table: &Table, ids: &[ProcessId]) -> Vec<i32> {
+    ids.iter()
+        .filter(|p| table.get(&p.pid).is_some_and(|row| row.started == p.started))
+        .map(|p| p.pid)
+        .collect()
 }
 
 /// Waits `grace` for the processes to end, then ends them and what they started.

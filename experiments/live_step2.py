@@ -1,14 +1,19 @@
-"""Step 2 against the real Codex: kill -9 the daemon, or Codex, at various moments.
+"""Step 2 against the real agent: kill -9 the daemon, or the agent, at various moments.
+
+Usage: live_step2.py [codex|claude]
 
 Each prompt appends one line to a file, so running it twice would show. Uses temporary data folders and
 a few small prompts. Build first: cargo build --release
 """
-import json, os, signal, sqlite3, subprocess, tempfile, time
+import json, os, signal, sqlite3, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from proctree import tree
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HUB = root + "/target/release/hub"
+
+AGENT = sys.argv[1] if len(sys.argv) > 1 else "codex"
+MODEL = {"codex": ["--model", "gpt-6-luna", "--effort", "low"], "claude": ["--provider", "claude", "--model", "haiku", "--full-access"]}[AGENT]
 
 def trial(a):
     victim, delay = a
@@ -25,7 +30,7 @@ def trial(a):
             return db.execute("SELECT status, attempts, coalesce(error, '') FROM turn").fetchone()
     d = daemon()
     try:
-        t = hub("new", "--cwd", work, "--model", "gpt-6-luna", "--effort", "low")
+        t = hub("new", "--cwd", work, *MODEL)
         hub("send", t, "Run exactly this shell command once, in the foreground, nothing else: echo ran >> marker; sleep 4", "--detach")
         end = time.monotonic() + 30
         while turn()[0] == "queued" and time.monotonic() < end: time.sleep(0.01)
@@ -38,7 +43,7 @@ def trial(a):
         if victim == "daemon":
             d.kill(); d.wait(); d = daemon()
         else:
-            os.kill(next(p for p, v in before.items() if v[3] == "codex"), signal.SIGKILL)
+            os.kill(next(p for p, v in before.items() if v[3] == AGENT), signal.SIGKILL)
         t0, end = time.monotonic(), time.monotonic() + 60
         while turn()[0] in ("queued", "starting", "running") and time.monotonic() < end: time.sleep(0.05)
         took = time.monotonic() - t0
@@ -53,7 +58,7 @@ def trial(a):
     finally:
         d.send_signal(signal.SIGTERM); d.wait(20)
 
-trials = [("daemon", x) for x in (0, 0.05, 0.3, 0.8, 1.5, 2.5, "command")] + [("codex", x) for x in (0, 0.5, 1.5, "command")]
+trials = [("daemon", x) for x in (0, 0.05, 0.3, 0.8, 1.5, 2.5, "command")] + [(AGENT, x) for x in (0, 0.5, 1.5, "command")]
 with ThreadPoolExecutor(3) as pool:
     lines = list(pool.map(trial, trials))
 print("\n".join(lines)); print(sum(l.startswith("PASS") for l in lines), "of", len(lines), "passed")

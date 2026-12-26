@@ -70,14 +70,25 @@ duplicates. If we hold more of a message than Codex saved, we keep ours.
 An interrupted turn never continues by itself. That avoids a loop where a turn that crashes
 the daemon is restarted forever.
 
+### With Claude
+
+The same table applies, with two differences:
+
+- We read Claude's transcript file ourselves, so no Claude has to start. If the prompt is not in it and any
+  line is damaged, the turn becomes `needs_review`.
+- Claude does not exit when the daemon dies. It carries on, so we stop it after the same 2 seconds. A turn
+  that it finished by then is imported as `completed`.
+
 ## After an agent crash
 
 If only the Codex process dies, every thread with a running turn is settled the same way, at once. All
 of them ask one new process. A thread that was still opening tries once more.
 
-A killed Codex leaves its commands running, and they lose the link to their parent. So while a command
-runs, we record everything below Codex: 0.3 seconds after it starts, then every 10 seconds. **A process
-that appears between two records can be missed.**
+A killed agent leaves its commands running, and they lose the link to their parent. So we record everything
+below the agent 0.3 seconds after it starts, after each new command, and after each approval. We look again
+every second for 10 seconds, then every 10 seconds. When the agent dies, we also stop everything in its
+process group. **A process with its own group that appears between two looks can be missed.** In 10 kills
+aimed at the short shells in which Codex loads `.zshrc`, 2 outlived it, and those ended by themselves.
 
 We watch the Codex process itself. Its output closing is not enough, because a surviving command can hold
 the pipe open.

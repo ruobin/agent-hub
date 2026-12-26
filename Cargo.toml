@@ -23,6 +23,11 @@ path = "src/bin/codex_replay.rs"
 name = "fake-codex"
 path = "src/bin/fake_codex.rs"
 
+# The same for Claude.
+[[bin]]
+name = "fake-claude"
+path = "src/bin/fake_claude.rs"
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }

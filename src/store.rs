@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Each entry takes the database one version further. Never change one that has shipped.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
@@ -53,6 +53,7 @@ ALTER TABLE process RENAME TO agent_process;
 ",
     // Only unfinished items have chunks, so the table stays small, and an index doubled the writes.
     "DROP INDEX chunk_by_item;",
+    "ALTER TABLE thread ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex';",
 ];
 
 /// Streamed text is shown at once, but may wait this long to be saved.
@@ -283,7 +284,7 @@ impl Tx<'_> {
     }
 }
 
-const THREAD: &str = "SELECT id, cwd, model, effort, access, native_id FROM thread";
+const THREAD: &str = "SELECT id, cwd, model, effort, access, native_id, provider FROM thread";
 const TURN: &str = "SELECT id, thread_id, prompt, status, native_id, error FROM turn";
 const APPROVAL: &str = "SELECT id, turn_id, kind, detail, reason, status, decision FROM approval";
 
@@ -295,6 +296,7 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         effort: r.get(3)?,
         access: r.get(4)?,
         native_id: r.get(5)?,
+        provider: r.get(6)?,
     })
 }
 
@@ -323,8 +325,8 @@ fn approval_row(r: &Row) -> rusqlite::Result<Approval> {
 
 pub fn add_thread(db: &Connection, t: &Thread) -> Result<()> {
     db.execute(
-        "INSERT INTO thread (id, cwd, model, effort, access) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![t.id, t.cwd, t.model, t.effort, t.access],
+        "INSERT INTO thread (id, cwd, model, effort, access, provider) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![t.id, t.cwd, t.model, t.effort, t.access, t.provider],
     )?;
     Ok(())
 }

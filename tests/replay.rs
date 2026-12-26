@@ -1,5 +1,6 @@
 //! Runs the whole daemon against recorded Codex sessions.
 
+use agent_hub::claude::ClaudeConfig;
 use agent_hub::client::Client;
 use agent_hub::codex::SessionConfig;
 use agent_hub::hub::{Config, Hub};
@@ -98,6 +99,11 @@ fn config(home: &std::path::Path, recording: &str, setup: Setup) -> Config {
     Config {
         home: home.to_owned(),
         idle: setup.idle,
+        claude: ClaudeConfig {
+            program: "false".into(),
+            config_dir: home.to_owned(),
+            stop_timeout: Duration::from_secs(1),
+        },
         codex: SessionConfig { program: setup.program, env, stop_timeout: setup.stop_timeout },
     }
 }
@@ -105,6 +111,7 @@ fn config(home: &std::path::Path, recording: &str, setup: Setup) -> Config {
 async fn new_thread(hub: &Hub, cwd: &std::path::Path) -> String {
     let thread = Thread {
         id: new_id(),
+        provider: Provider::Codex,
         cwd: cwd.to_str().unwrap().into(),
         model: None,
         effort: None,

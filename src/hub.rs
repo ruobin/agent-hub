@@ -1,8 +1,10 @@
 //! The daemon's state: the store and one actor per thread in use.
 
 use crate::actor::{self, Reply, Request};
-use crate::codex::{Codex, SessionConfig};
+use crate::claude::ClaudeConfig;
+use crate::codex::SessionConfig;
 use crate::model::*;
+use crate::providers::Providers;
 use crate::store::{self, Store};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
@@ -20,13 +22,15 @@ pub struct Config {
     /// How long an agent stays open with nothing to do.
     pub idle: Duration,
     pub codex: SessionConfig,
+    pub claude: ClaudeConfig,
 }
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        let user_home = || std::env::home_dir().context("no home folder");
         let home = match std::env::var_os("AGENT_HUB_HOME") {
             Some(dir) => PathBuf::from(dir),
-            None => std::env::home_dir().context("no home folder")?.join(".agent-hub"),
+            None => user_home()?.join(".agent-hub"),
         };
         let idle = match std::env::var("AGENT_HUB_IDLE_SECONDS") {
             Ok(s) => s.parse().context("AGENT_HUB_IDLE_SECONDS must be a whole number")?,
@@ -40,6 +44,14 @@ impl Config {
                 env: Vec::new(),
                 stop_timeout: Duration::from_secs(10),
             },
+            claude: ClaudeConfig {
+                program: std::env::var("AGENT_HUB_CLAUDE").unwrap_or_else(|_| "claude".into()),
+                config_dir: match std::env::var_os("CLAUDE_CONFIG_DIR") {
+                    Some(dir) => PathBuf::from(dir),
+                    None => user_home()?.join(".claude"),
+                },
+                stop_timeout: Duration::from_secs(10),
+            },
         })
     }
 
@@ -51,7 +63,7 @@ impl Config {
 pub struct Hub {
     pub store: Store,
     config: Arc<Config>,
-    codex: Arc<Codex>,
+    providers: Arc<Providers>,
     actors: Mutex<HashMap<String, mpsc::Sender<Request>>>,
     /// Held for as long as the daemon runs, so a second one cannot start.
     _lock: std::fs::File,
@@ -78,9 +90,16 @@ impl Hub {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let store = Store::open(&config.home.join("hub.sqlite"))?;
-        let codex = Codex::new(config.codex.clone(), store.clone(), config.home.clone()).await?;
-        let hub =
-            Arc::new(Self { store, config: Arc::new(config), codex, actors: Mutex::default(), _lock: lock });
+        let providers =
+            Providers::new(config.codex.clone(), config.claude.clone(), store.clone(), config.home.clone())
+                .await?;
+        let hub = Arc::new(Self {
+            store,
+            config: Arc::new(config),
+            providers,
+            actors: Mutex::default(),
+            _lock: lock,
+        });
         // Actors settle what an earlier run left open, and send prompts that never went out.
         for id in hub.store.read(|db, _| store::threads_with_open_turns(db)).await? {
             hub.actor(&id).await?;
@@ -105,7 +124,7 @@ impl Hub {
         }
         let (tx, rx) = mpsc::channel(64);
         let (store, config) = (self.store.clone(), self.config.clone());
-        tokio::spawn(actor::run(store, config, self.codex.clone(), thread, rx));
+        tokio::spawn(actor::run(store, config, self.providers.clone(), thread, rx));
         actors.insert(thread_id.to_owned(), tx.clone());
         Ok(tx)
     }
@@ -166,7 +185,7 @@ impl Hub {
             for wait in waiting {
                 let _ = wait.await;
             }
-            self.codex.closed().await;
+            self.providers.closed().await;
         };
         if tokio::time::timeout(SHUTDOWN_TIMEOUT, all).await.is_err() {
             tracing::warn!("some agents did not stop in time");

@@ -2,32 +2,22 @@
 //! closes when the last one lets go.
 
 use super::protocol;
-use crate::process::{self, ProcessId};
-use crate::store::{self, Store};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::child::{AgentProcess, LAST_LINES, Schedule, Tracked};
+use crate::process;
+use crate::store::Store;
+use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-/// The full history of a long thread is one line. We saw 124 MB.
-const MAX_LINE: u64 = 512 * 1024 * 1024;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long to keep reading after Codex has exited.
-const LAST_LINES: Duration = Duration::from_millis(300);
-/// How long Codex gets to save its history and exit after its daemon dies. It needs about 0.3 s.
-const EXIT_GRACE: Duration = Duration::from_secs(2);
-/// A command needs a moment to start before it can be recorded, and may start others later.
-const RECORD_AFTER: Duration = Duration::from_millis(300);
-const RECORD_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
@@ -43,26 +33,11 @@ pub struct Codex {
     dir: PathBuf,
     store: Store,
     current: tokio::sync::Mutex<Option<Arc<Connection>>>,
-    leftovers: watch::Receiver<Option<bool>>,
 }
 
 impl Codex {
-    /// Also starts stopping whatever an earlier daemon's Codex left running.
-    pub async fn new(config: SessionConfig, store: Store, dir: PathBuf) -> Result<Arc<Self>> {
-        // Read before any process of ours is recorded, so only earlier ones are stopped.
-        let old = store.read(|db, _| store::processes(db)).await?;
-        let (done, leftovers) = watch::channel(None);
-        let cleaner = store.clone();
-        tokio::spawn(async move {
-            let gone = stop_and_forget(&cleaner, old, EXIT_GRACE).await;
-            let _ = done.send(Some(gone));
-        });
-        Ok(Arc::new(Self { config, dir, store, current: Default::default(), leftovers }))
-    }
-
-    /// Waits until that is done. Returns whether nothing is certainly left.
-    pub async fn leftovers_gone(&self) -> bool {
-        self.leftovers.clone().wait_for(Option::is_some).await.is_ok_and(|gone| *gone == Some(true))
+    pub fn new(config: SessionConfig, store: Store, dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self { config, dir, store, current: Default::default() })
     }
 
     /// Joins the running process, or starts one.
@@ -98,90 +73,22 @@ impl Codex {
     }
 
     async fn start(&self) -> Result<Link> {
-        let mut child = Command::new(&self.config.program)
-            .arg("app-server")
-            .envs(self.config.env.iter().cloned())
-            .current_dir(&self.dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("cannot start {}", self.config.program))?;
-        let pid = child.id().context("Codex exited while starting")? as i32;
-        // Known before any prompt is sent, so recovery can tell when it is gone.
-        let seen = process::tree(pid).await;
-        if seen.is_empty() && child.try_wait()?.is_none() {
-            process::terminate(&mut child).await;
-            bail!("cannot list processes, so Codex could not be cleaned up after a crash");
-        }
-        let ids = seen.clone();
-        self.store.write(move |tx| store::update_processes(&tx.db, &[], &ids)).await?;
-
-        let (out, mut out_rx) = mpsc::channel::<String>(64);
+        let mut command = Command::new(&self.config.program);
+        command.arg("app-server").envs(self.config.env.iter().cloned()).current_dir(&self.dir);
         let (stop, mut stopping) = watch::channel(Stop::No);
-        let mut stdin = child.stdin.take().expect("piped");
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    line = out_rx.recv() => match line {
-                        Some(line) if stdin.write_all(line.as_bytes()).await.is_ok() => {}
-                        _ => break,
-                    },
-                    _ = stop_asked(&mut stopping) => break,
-                }
-            }
-            // Dropping stdin here tells Codex to save, stop its commands and exit.
-        });
-
-        let (lines_tx, lines) = mpsc::channel(256);
-        let stdout = child.stdout.take().expect("piped");
-        tokio::spawn(async move {
-            let mut stdout = BufReader::new(stdout);
-            loop {
-                let mut buf = Vec::new();
-                let line = match (&mut stdout).take(MAX_LINE).read_until(b'\n', &mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) if n as u64 == MAX_LINE => Err(anyhow!("Codex sent a line over 512 MB")),
-                    Ok(_) if buf.iter().all(u8::is_ascii_whitespace) => continue,
-                    Ok(_) => serde_json::from_slice(&buf).context("Codex sent a line that is not JSON"),
-                };
-                let failed = line.is_err();
-                if lines_tx.send(line).await.is_err() || failed {
-                    break;
-                }
-            }
-        });
-
-        // Keep the last few lines of stderr to explain an unexpected exit.
-        let last_words = Arc::new(Mutex::new(VecDeque::new()));
-        let stderr = child.stderr.take().expect("piped");
-        let words = last_words.clone();
-        let stderr_done = tokio::spawn(async move {
-            let mut stderr = BufReader::new(stderr);
-            let mut buf = Vec::new();
-            while let Ok(1..) = (&mut stderr).take(8192).read_until(b'\n', &mut buf).await {
-                let line = String::from_utf8_lossy(&buf).trim().to_owned();
-                buf.clear();
-                tracing::debug!(target: "codex", "{line}");
-                let mut words = words.lock().unwrap();
-                words.push_back(line);
-                if words.len() > 5 {
-                    words.pop_front();
-                }
-            }
-        });
-
+        // Closing stdin tells Codex to save, stop its commands and exit.
+        let close = async move {
+            stop_asked(&mut stopping).await;
+        };
+        let process = AgentProcess::start("Codex", command, &self.store, close).await?;
+        let AgentProcess { mut child, out, lines, tracked, last_words } = process;
         let conn = Arc::new(Connection {
-            pid,
-            store: self.store.clone(),
+            tracked,
             out,
             stop,
             next_id: AtomicU64::new(1),
             started: AtomicBool::new(false),
             routes: Mutex::default(),
-            seen: tokio::sync::Mutex::new(seen),
             exit: OnceLock::new(),
             closed: watch::channel(false).0,
         });
@@ -194,31 +101,15 @@ impl Codex {
                 Err(e) => format!("{e:#}"),
             };
             conn.end(&mut child, clean).await;
-            // A command can outlive Codex and hold stderr open, so do not wait long.
-            let _ = timeout(Duration::from_millis(200), stderr_done).await;
             if !clean {
-                for line in last_words.lock().unwrap().iter() {
-                    error = format!("{error}\n{line}");
-                }
+                error = last_words.add_to(error).await;
             }
-            let seen = conn.seen.lock().await.clone();
-            let gone = stop_and_forget(&conn.store, seen, Duration::ZERO).await;
+            let gone = conn.tracked.clone().stop_rest().await;
             let _ = conn.exit.set((error, gone));
             conn.closed.send_replace(true);
         });
         Ok(link)
     }
-}
-
-/// Ends the processes and what they started. Returns whether all are certainly gone.
-async fn stop_and_forget(store: &Store, ids: Vec<ProcessId>, grace: Duration) -> bool {
-    let gone = process::stop_leftovers(ids.clone(), grace).await;
-    if !gone {
-        tracing::warn!("some of Codex's processes could not be stopped");
-    } else if let Err(e) = store.write(move |tx| store::update_processes(&tx.db, &ids, &[])).await {
-        tracing::warn!("could not forget Codex's processes: {e:#}");
-    }
-    gone
 }
 
 enum Stop {
@@ -252,15 +143,12 @@ struct Routes {
 }
 
 pub(super) struct Connection {
-    pid: i32,
-    store: Store,
+    tracked: Arc<Tracked>,
     out: mpsc::Sender<String>,
     stop: watch::Sender<Stop>,
     next_id: AtomicU64,
     started: AtomicBool,
     routes: Mutex<Routes>,
-    /// What this process has running, as far as we know.
-    seen: tokio::sync::Mutex<Vec<ProcessId>>,
     /// Why it ended, and whether all it started is certainly gone.
     exit: OnceLock<(String, bool)>,
     closed: watch::Sender<bool>,
@@ -306,7 +194,7 @@ impl Connection {
     ) -> Result<()> {
         let mut stop = self.stop.subscribe();
         let mut exited: Option<Instant> = None;
-        let mut record_at: Option<Instant> = None;
+        let mut look = Schedule::new();
         // Running commands, and the thread each belongs to.
         let mut commands: HashMap<String, String> = HashMap::new();
         let gone = || match self.started.load(Ordering::Relaxed) {
@@ -320,9 +208,8 @@ impl Connection {
                     Some(why) => bail!("{why}"),
                     None => break,
                 },
-                _ = sleep_until(record_at.unwrap_or_else(Instant::now)), if record_at.is_some() => {
-                    record_at = (!commands.is_empty()).then(|| Instant::now() + RECORD_EVERY);
-                    tokio::spawn(self.clone().record());
+                _ = look.due(!commands.is_empty()) => {
+                    tokio::spawn(self.tracked.clone().record());
                 }
                 // It may have said something just before, so read that first.
                 _ = child.wait(), if exited.is_none() => exited = Some(Instant::now() + LAST_LINES),
@@ -336,11 +223,13 @@ impl Connection {
                             let id = p["item"]["id"].as_str().unwrap_or_default();
                             if m == "item/started" {
                                 commands.insert(id.to_owned(), thread.to_owned());
-                                record_at = Some(Instant::now() + RECORD_AFTER);
+                                look.expect();
                             } else {
                                 commands.remove(id);
                             }
                         }
+                        // Codex then runs shells of its own, to learn the user's environment.
+                        Some("thread/started" | "turn/started") => look.expect(),
                         Some("turn/completed") => commands.retain(|_, t| t != thread),
                         _ => {}
                     }
@@ -394,17 +283,6 @@ impl Connection {
         self.close(&mut self.routes.lock().unwrap());
         if !clean || timeout(EXIT_TIMEOUT, child.wait()).await.is_err() {
             process::terminate(child).await;
-        }
-    }
-
-    /// Notes what Codex has running, so it can be stopped if Codex dies.
-    async fn record(self: Arc<Self>) {
-        let mut seen = self.seen.lock().await;
-        let Some(now) = process::refresh(self.pid, &seen).await else { return };
-        let (old, new) = (seen.clone(), now.clone());
-        *seen = now;
-        if let Err(e) = self.store.write(move |tx| store::update_processes(&tx.db, &old, &new)).await {
-            tracing::warn!("could not record Codex's processes: {e:#}");
         }
     }
 

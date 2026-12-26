@@ -1,8 +1,53 @@
 # Claude adapter: what we know
 
-**Not built yet.** These are results from experiments with `claude` 2.1.358 and Haiku on 2026-12-27, with
-the user's settings, hooks and MCP servers turned off. Scripts: `c1_approve_stop.py`, `c2_endings.py` and
-`c4_gaps.py` in `experiments/`.
+**Built 2026-12-27,** in `src/claude/`. Checked with `claude` 2.1.358 and Haiku.
+
+```
+hub new --provider claude [--model haiku] [--read-only | --full-access]
+```
+
+## How the adapter works
+
+- **One `claude` process per thread.** It closes when idle, by SIGTERM, and resumes on the next prompt.
+- **It loads the user's normal settings,** hooks, plugins and MCP servers. This includes a project's own
+  `.claude` folder, whose hooks can run commands. `claude -p` shows no trust question, so **only open
+  threads in folders you trust.**
+- **Access:**
+
+  | Thread | Claude's mode | What it means |
+  |---|---|---|
+  | `--read-only` | `default`, plus "ask" rules | Asks before every command, edit and MCP call, even harmless ones like `ls`. "Ask" beats the user's own "allow" rules |
+  | normal | `acceptEdits` | Edits in the folder are free. The user's "allow" and "deny" rules apply, so a general "allow" for `Edit` may cover other folders too |
+  | `--full-access` | `bypassPermissions` | Never asks |
+
+- **"Yes for the session" stays in the session.** Claude suggests saving the rule in the user's settings
+  and switching to a laxer mode. We take only the rule. In a read-only thread it has no lasting effect.
+- **Background work is off,** as are `Monitor`, `ScheduleWakeup` and scheduled jobs. Claude starts a turn
+  by itself when such work ends, which would break "one prompt, one turn". Claude runs the command
+  normally instead.
+- **`AskUserQuestion` is off,** because we have no form for it yet. Claude asks in plain text.
+- **Subagents' own messages are not shown.** Their approvals are.
+- **Processes are noted often,** because Claude announces a command some time before starting it: after
+  0.3 seconds, then every second for 10 seconds, then every 10 seconds. This starts afresh with every tool
+  call and approval. Codex now gets the same.
+
+## Results with real Claude
+
+| Check | Result |
+|---|---|
+| Daemon or Claude killed at 11 moments (`live_step2.py claude`) | 11 of 11: no command ran twice, nothing was left running |
+| Approvals, stop, idle, resume, transcript (`live_claude.py`) | 14 of 14 |
+| Stop a command | 0.06–0.09 s |
+| Answer after an idle close | 2.1–3.7 s |
+| Memory per open thread | 64 MB for Claude, plus about 220 MB for this user's MCP servers |
+
+After a daemon crash, a Claude thread took 3 to 7 seconds to settle, because its MCP servers are slow to
+stop.
+
+## Experiments before building
+
+Scripts: `c1_approve_stop.py`, `c2_endings.py`, `c4_gaps.py`, `c5_settings.py` and `c6_edges.py` in
+`experiments/`. Except for one trial in C5, these ran without the user's settings and MCP servers.
 
 ## Verdict
 
@@ -60,6 +105,6 @@ completed turn to import or stop what is still running.
 
 ## Not tested
 
-- The user's own settings, hooks and MCP servers, which will add memory and start time
-- Long threads, subagents, images, and `AskUserQuestion`
-- Whether a permission rule in the user's settings can approve something before we are asked
+- Long threads, subagents, images, and running out of the plan's limit
+- Whether a hook that approves things can get past the "ask" rules of a read-only thread
+- A folder with its own `.claude` settings

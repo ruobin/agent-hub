@@ -1,11 +1,11 @@
 //! The only task that changes a thread. It takes requests and agent events one at a time.
 
 use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem, Found};
-use crate::codex::{self, Codex};
 use crate::hub::Config;
 use crate::model::*;
 use crate::output::OutputFile;
 use crate::process::crash_point;
+use crate::providers::Providers;
 use crate::store::{self, Store};
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
@@ -51,7 +51,7 @@ enum Piece {
 struct Actor {
     store: Store,
     config: Arc<Config>,
-    codex: Arc<Codex>,
+    providers: Arc<Providers>,
     thread: Thread,
     agent: Option<AgentHandle>,
     /// The agent has opened the thread and can take a prompt.
@@ -77,14 +77,14 @@ struct Actor {
 pub async fn run(
     store: Store,
     config: Arc<Config>,
-    codex: Arc<Codex>,
+    providers: Arc<Providers>,
     thread: Thread,
     mut requests: mpsc::Receiver<Request>,
 ) {
     let mut actor = Actor {
         store,
         config,
-        codex,
+        providers,
         thread,
         agent: None,
         ready: false,
@@ -125,7 +125,7 @@ impl Actor {
         &mut self,
         requests: &mut mpsc::Receiver<Request>,
     ) -> Result<Option<oneshot::Sender<()>>> {
-        let gone = self.codex.leftovers_gone().await;
+        let gone = self.providers.leftovers_gone().await;
         self.settle("agent-hub stopped during this turn", gone).await?;
         self.next_turn().await?;
         loop {
@@ -147,12 +147,12 @@ impl Actor {
         }
     }
 
-    /// Finds out what became of turns whose agent died, by asking a new agent for its history.
+    /// Finds out what became of turns whose agent died, from the agent's own history.
     /// `gone` says whether everything the old one started has certainly ended. See `docs/recovery.md`.
     async fn settle(&mut self, why: &str, gone: bool) -> Result<()> {
         let id = self.thread.id.clone();
         for turn in self.store.read(move |db, _| store::abandoned_turns(db, &id)).await? {
-            let found = codex::find_prompt(&self.codex, &self.thread, &turn.id).await;
+            let found = self.providers.find_prompt(&self.thread, &turn.id).await;
             tracing::info!(
                 "turn {}: {why}; found {}",
                 turn.id,
@@ -366,17 +366,19 @@ impl Actor {
                     tx.save_turn(&turn)?;
                     tx.db.execute("UPDATE turn SET attempts = attempts + 1 WHERE id = ?1", [&turn.id])?;
                 }
-                Ok(Some(turn))
+                let sql = "SELECT EXISTS (SELECT 1 FROM turn WHERE thread_id = ?1 AND native_id IS NOT NULL)";
+                let has_history: bool = tx.db.query_row(sql, [&thread_id], |r| r.get(0))?;
+                Ok(Some((turn, has_history)))
             })
             .await?;
-        let Some(turn) = next else { return Ok(()) };
+        let Some((turn, has_history)) = next else { return Ok(()) };
         if ready {
             crash_point("starting");
             self.tell(AgentCommand::StartTurn { message_id: turn.id.clone(), text: turn.prompt.clone() });
             self.turn = Some(turn);
         } else if self.agent.is_none() {
             self.starts += 1;
-            self.agent = Some(codex::spawn(self.codex.clone(), self.thread.clone()));
+            self.agent = Some(self.providers.spawn(self.thread.clone(), has_history));
         }
         Ok(())
     }

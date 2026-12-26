@@ -4,12 +4,13 @@ import glob, json, os, queue, signal, subprocess, tempfile, threading, time, uui
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
 
 class Claude:
-    def __init__(self, cwd, session=None, resume=None, mode="default", extra=()):
+    def __init__(self, cwd, session=None, resume=None, mode="default", extra=(), env=(), user=False):
+        """`user` loads the user's own settings, plugins and MCP servers."""
         self.cwd, self.session = cwd, resume or session or str(uuid.uuid4())
         self.p = subprocess.Popen(["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio", "--permission-mode", mode,
-            "--model", "haiku", "--setting-sources", "", "--strict-mcp-config", *(["--resume", resume] if resume else ["--session-id", self.session]), *extra],
-            cwd=cwd, env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            "--model", "haiku", *([] if user else ["--setting-sources", "", "--strict-mcp-config"]), *(["--resume", resume] if resume else ["--session-id", self.session]), *extra],
+            cwd=cwd, env={**ENV, **dict(env)}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         self.inbox, self.seen, self.err = queue.Queue(), [], []
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=lambda: self.err.extend(self.p.stderr), daemon=True).start()

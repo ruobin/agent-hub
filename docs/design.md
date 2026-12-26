@@ -38,7 +38,8 @@ hub (CLI) ──WebSocket, 127.0.0.1──> hub daemon
                                      ├─ thread actor (one per active thread)
                                      ├─ store: one SQLite writer thread
                                      ├─ session (one per active thread)
-                                     └─ codex app-server, one process shared by all sessions
+                                     ├─ codex app-server, one process shared by all Codex sessions
+                                     └─ claude, one process per Claude session
 ```
 
 One crate and one binary, `hub`. `hub daemon` runs the server; the other subcommands
@@ -51,8 +52,8 @@ are clients.
 - **Session.** One thread's use of the agent process.
 - **Server** (`src/codex/server.rs`). Owns the process, passes each message to its thread, and records
   what is running. Separate tasks read stdout, write stdin and drain stderr.
-- **Adapter.** Translates one provider's protocol. The core reads declared capabilities
-  and never checks a provider's name.
+- **Adapter.** Translates one provider's protocol. `src/providers.rs` picks the adapter, and
+  nothing else in the core checks a provider's name.
 
 ## Words
 
@@ -70,7 +71,8 @@ The core sends an adapter commands (start a turn, interrupt, answer, shut down) 
 
 An adapter must also answer one question after a restart: "did you receive this prompt?" Recovery depends on it. See [recovery.md](recovery.md).
 
-We designed this against Codex alone, so expect it to change when Claude arrives.
+Claude fitted this without changing the commands or events. A new adapter needs `spawn` and `find_prompt`, and
+`src/child.rs` runs its process and keeps track of what that starts.
 
 ## Storage
 
@@ -117,6 +119,8 @@ Every queue is bounded.
 - Listen on `127.0.0.1` only. Clients need a random token from a file only the owner can read.
 - Reject WebSocket requests that carry a browser `Origin`, so a web page cannot connect.
 - By default Codex can write only inside the thread's folder and asks before going further.
+- Claude has no sandbox. The user's own "allow" rules apply, except in read-only threads. A project's
+  `.claude` settings are loaded too, so only open threads in trusted folders.
   Full access is an explicit choice per thread.
 - Never log prompts, output or credentials at the default level. Logins stay with each
   provider's own CLI.

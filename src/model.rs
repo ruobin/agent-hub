@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 
 /// An enum stored in SQLite and sent to clients under the same names.
 macro_rules! text_enum {
-    ($(#[$doc:meta])* $name:ident { $($variant:ident = $text:literal),+ $(,)? }) => {
+    ($(#[$doc:meta])* $name:ident { $($(#[$note:meta])* $variant:ident = $text:literal),+ $(,)? }) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-        pub enum $name { $(#[serde(rename = $text)] $variant),+ }
+        pub enum $name { $($(#[$note])* #[serde(rename = $text)] $variant),+ }
 
         impl $name {
             pub fn as_str(self) -> &'static str {
@@ -37,6 +37,11 @@ macro_rules! text_enum {
 text_enum!(
     /// What an agent may do without asking.
     Access { ReadOnly = "read_only", Workspace = "workspace", Full = "full" }
+);
+text_enum!(
+    /// Who runs a thread's agent.
+    #[derive(Default)]
+    Provider { #[default] Codex = "codex", Claude = "claude" }
 );
 text_enum!(TurnStatus {
     Queued = "queued",
@@ -77,6 +82,8 @@ impl TurnStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
+    #[serde(default)]
+    pub provider: Provider,
     pub cwd: String,
     pub model: Option<String>,
     pub effort: Option<String>,

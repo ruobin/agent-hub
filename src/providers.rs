@@ -1,0 +1,58 @@
+//! Sends each thread to the agent it was created for.
+
+use crate::agent::{AgentHandle, Found};
+use crate::child::Leftovers;
+use crate::claude::{self, ClaudeConfig};
+use crate::codex::{self, Codex, SessionConfig};
+use crate::model::{Provider, Thread};
+use crate::store::Store;
+use anyhow::Result;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub struct Providers {
+    codex: Arc<Codex>,
+    claude: ClaudeConfig,
+    store: Store,
+    leftovers: Leftovers,
+}
+
+impl Providers {
+    /// Also starts stopping whatever an earlier daemon's agents left running.
+    pub async fn new(
+        codex: SessionConfig,
+        claude: ClaudeConfig,
+        store: Store,
+        home: PathBuf,
+    ) -> Result<Arc<Self>> {
+        let leftovers = Leftovers::stop(&store).await?;
+        let codex = Codex::new(codex, store.clone(), home);
+        Ok(Arc::new(Self { codex, claude, store, leftovers }))
+    }
+
+    /// Waits for that. Returns whether nothing is certainly left.
+    pub async fn leftovers_gone(&self) -> bool {
+        self.leftovers.gone().await
+    }
+
+    /// `has_history` says whether the agent has confirmed a prompt in this thread before.
+    pub fn spawn(&self, thread: Thread, has_history: bool) -> AgentHandle {
+        match thread.provider {
+            Provider::Codex => codex::spawn(self.codex.clone(), thread),
+            Provider::Claude => claude::spawn(self.claude.clone(), self.store.clone(), thread, has_history),
+        }
+    }
+
+    /// Finds out what became of a prompt, without starting or changing anything.
+    pub async fn find_prompt(&self, thread: &Thread, message_id: &str) -> Result<Found> {
+        match thread.provider {
+            Provider::Codex => codex::find_prompt(&self.codex, thread, message_id).await,
+            Provider::Claude => claude::find_prompt(&self.claude, thread, message_id).await,
+        }
+    }
+
+    /// Waits for a shared process that is closing, if there is one.
+    pub async fn closed(&self) {
+        self.codex.closed().await;
+    }
+}
