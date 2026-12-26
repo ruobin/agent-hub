@@ -1,0 +1,124 @@
+//! The few app-server messages we use. `tests/schema.rs` checks what we send.
+
+use crate::agent::AgentItem;
+use crate::model::{Access, Decision, ItemKind, ItemStatus, Thread};
+use serde_json::{Map, Value, json};
+
+pub fn initialize() -> Value {
+    json!({
+        "clientInfo": { "name": "agent-hub", "title": "agent-hub", "version": env!("CARGO_PKG_VERSION") },
+        // For `thread/backgroundTerminals/clean`.
+        "capabilities": { "experimentalApi": true },
+    })
+}
+
+fn settings(t: &Thread) -> Map<String, Value> {
+    let (sandbox, approvals) = match t.access {
+        Access::ReadOnly => ("read-only", "on-request"),
+        Access::Workspace => ("workspace-write", "on-request"),
+        Access::Full => ("danger-full-access", "never"),
+    };
+    let mut p = Map::new();
+    p.insert("cwd".into(), json!(t.cwd));
+    p.insert("sandbox".into(), json!(sandbox));
+    p.insert("approvalPolicy".into(), json!(approvals));
+    if let Some(model) = &t.model {
+        p.insert("model".into(), json!(model));
+    }
+    p
+}
+
+/// `thread/start` for a new thread, `thread/resume` for one Codex knows.
+pub fn open_thread(t: &Thread) -> (&'static str, Value) {
+    let mut p = settings(t);
+    match &t.native_id {
+        None => ("thread/start", p.into()),
+        Some(id) => {
+            p.insert("threadId".into(), json!(id));
+            ("thread/resume", p.into())
+        }
+    }
+}
+
+pub fn start_turn(thread: &str, message_id: &str, text: &str, effort: Option<&str>) -> Value {
+    let mut p = json!({
+        "threadId": thread,
+        "clientUserMessageId": message_id,
+        "input": [{ "type": "text", "text": text }],
+    });
+    if let Some(effort) = effort {
+        p["effort"] = json!(effort);
+    }
+    p
+}
+
+pub fn interrupt(thread: &str, turn: &str) -> Value {
+    json!({ "threadId": thread, "turnId": turn })
+}
+
+pub fn clean_terminals(thread: &str) -> Value {
+    json!({ "threadId": thread })
+}
+
+pub fn approval_answer(decision: Decision) -> Value {
+    let word = match decision {
+        Decision::Accept => "accept",
+        Decision::AcceptForSession => "acceptForSession",
+        Decision::Decline => "decline",
+    };
+    json!({ "decision": word })
+}
+
+/// Turns a Codex item into ours. `None` for the user's own message, which we already have.
+pub fn item(v: &Value) -> Option<AgentItem> {
+    let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
+    let mut item = AgentItem {
+        native_id: v["id"].as_str()?.to_owned(),
+        kind: ItemKind::Other,
+        status: match v["status"].as_str() {
+            Some("inProgress") => ItemStatus::InProgress,
+            Some("failed") => ItemStatus::Failed,
+            Some("declined") => ItemStatus::Declined,
+            _ => ItemStatus::Completed,
+        },
+        title: String::new(),
+        text: None,
+        exit_code: None,
+        output: None,
+    };
+    match v["type"].as_str()? {
+        "userMessage" => return None,
+        "agentMessage" => {
+            item.kind = ItemKind::Message;
+            item.text = Some(text("text"));
+        }
+        "reasoning" => {
+            item.kind = ItemKind::Reasoning;
+            let parts: Vec<_> = v["summary"].as_array()?.iter().filter_map(Value::as_str).collect();
+            item.text = Some(parts.join("\n\n"));
+        }
+        "commandExecution" => {
+            item.kind = ItemKind::Command;
+            item.title = text("command");
+            item.exit_code = v["exitCode"].as_i64();
+            item.output = v["aggregatedOutput"].as_str().map(str::to_owned);
+        }
+        "fileChange" => {
+            item.kind = ItemKind::FileChange;
+            let changes = v["changes"].as_array()?;
+            let all = |key: &str, sep: &str| {
+                changes.iter().filter_map(|c| c[key].as_str()).collect::<Vec<_>>().join(sep)
+            };
+            item.title = all("path", ", ");
+            item.text = Some(all("diff", "\n"));
+        }
+        "mcpToolCall" => item.title = format!("{}.{}", text("server"), text("tool")),
+        "webSearch" => item.title = format!("web search: {}", text("query")),
+        "plan" => {
+            item.title = "plan".into();
+            item.text = Some(text("text"));
+        }
+        other => item.title = other.to_owned(),
+    }
+    Some(item)
+}

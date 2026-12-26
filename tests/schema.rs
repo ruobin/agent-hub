@@ -1,0 +1,68 @@
+//! Checks what we send to Codex against its published schema.
+
+use agent_hub::codex::protocol::*;
+use agent_hub::model::{Access, Decision, Thread};
+use serde_json::Value;
+
+fn check(file: &str, sent: &Value) {
+    let path = format!("{}/tests/schema/{file}.json", env!("CARGO_MANIFEST_DIR"));
+    let schema: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for key in sent.as_object().unwrap().keys() {
+        assert!(schema["properties"].get(key).is_some(), "{file} has no field {key}");
+    }
+    for key in schema["required"].as_array().into_iter().flatten() {
+        assert!(sent.get(key.as_str().unwrap()).is_some(), "{file} needs {key}");
+    }
+}
+
+/// Whether `word` appears in the schema as an allowed value.
+fn allows(file: &str, word: &str) -> bool {
+    fn find(v: &Value, word: &str) -> bool {
+        match v {
+            Value::Object(o) => {
+                o.get("enum").and_then(Value::as_array).is_some_and(|e| e.iter().any(|x| x == word))
+                    || o.values().any(|v| find(v, word))
+            }
+            Value::Array(a) => a.iter().any(|v| find(v, word)),
+            _ => false,
+        }
+    }
+    let path = format!("{}/tests/schema/{file}.json", env!("CARGO_MANIFEST_DIR"));
+    find(&serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap(), word)
+}
+
+#[test]
+fn requests_match_the_schema() {
+    check("InitializeParams", &initialize());
+    check("TurnStartParams", &start_turn("t", "m", "hi", Some("low")));
+    check("TurnInterruptParams", &interrupt("t", "u"));
+    check("ThreadBackgroundTerminalsCleanParams", &clean_terminals("t"));
+    for access in [Access::ReadOnly, Access::Workspace, Access::Full] {
+        for (native_id, file) in [(None, "ThreadStartParams"), (Some("t".to_owned()), "ThreadResumeParams")] {
+            let t = Thread {
+                id: "x".into(),
+                cwd: "/tmp".into(),
+                model: Some("m".into()),
+                effort: None,
+                access,
+                native_id,
+            };
+            let (_, p) = open_thread(&t);
+            check(file, &p);
+            for key in ["sandbox", "approvalPolicy"] {
+                assert!(allows(file, p[key].as_str().unwrap()), "{file} does not allow {}", p[key]);
+            }
+        }
+    }
+}
+
+#[test]
+fn approval_answers_match_the_schema() {
+    for file in ["CommandExecutionRequestApprovalResponse", "FileChangeRequestApprovalResponse"] {
+        for d in [Decision::Accept, Decision::AcceptForSession, Decision::Decline] {
+            let answer = approval_answer(d);
+            check(file, &answer);
+            assert!(allows(file, answer["decision"].as_str().unwrap()));
+        }
+    }
+}

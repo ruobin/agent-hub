@@ -1,0 +1,346 @@
+//! `hub`: the daemon and its command-line client.
+
+use agent_hub::api;
+use agent_hub::client::Client;
+use agent_hub::hub::{Config, Hub};
+use agent_hub::model::*;
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use tokio::signal::unix::{SignalKind, signal};
+
+/// Run coding agents side by side.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the daemon in this terminal
+    Daemon,
+    /// Create a thread and print its ID
+    New(New),
+    /// Send a prompt and follow the answer
+    Send {
+        thread: String,
+        prompt: String,
+        /// Return at once instead of following the answer
+        #[arg(long)]
+        detach: bool,
+        /// Also show what commands print
+        #[arg(long)]
+        output: bool,
+    },
+    /// Show a thread's recent turns, then follow it
+    Watch {
+        thread: String,
+        /// Also show what commands print
+        #[arg(long)]
+        output: bool,
+    },
+    /// Answer an approval request
+    Approve {
+        approval: String,
+        /// Say no
+        #[arg(long, conflicts_with = "session")]
+        deny: bool,
+        /// Say yes, and allow the same thing for the rest of the session
+        #[arg(long)]
+        session: bool,
+    },
+    /// Stop a thread's turn, its commands, and its waiting prompts
+    Stop { thread: String },
+    /// List threads
+    List,
+}
+
+#[derive(Args)]
+struct New {
+    /// The folder the agent works in
+    #[arg(long, default_value = ".")]
+    cwd: PathBuf,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    effort: Option<String>,
+    /// Ask before any change
+    #[arg(long, conflicts_with = "full_access")]
+    read_only: bool,
+    /// Never ask, and do not limit what commands can touch
+    #[arg(long)]
+    full_access: bool,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(Cli::parse().command).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("hub: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(command: Command) -> Result<ExitCode> {
+    let config = Config::from_env()?;
+    if let Command::Daemon = command {
+        return daemon(config).await.map(|()| ExitCode::SUCCESS);
+    }
+    let mut hub = Client::connect(&config.home).await?;
+    match command {
+        Command::Daemon => unreachable!("handled above"),
+        Command::New(new) => {
+            let cwd = std::fs::canonicalize(&new.cwd)
+                .with_context(|| format!("cannot find {}", new.cwd.display()))?;
+            let thread = Thread {
+                id: new_id(),
+                cwd: cwd.to_str().context("the folder's name is not valid text")?.to_owned(),
+                model: new.model,
+                effort: new.effort,
+                access: match (new.read_only, new.full_access) {
+                    (true, _) => Access::ReadOnly,
+                    (_, true) => Access::Full,
+                    _ => Access::Workspace,
+                },
+                native_id: None,
+            };
+            let thread: Thread = hub.call("thread.new", json!(thread)).await?;
+            println!("{}", thread.id);
+        }
+        Command::Send { thread, prompt, detach, output } => {
+            let thread_id = find(&mut hub, "thread", &thread).await?;
+            let mut view = View { output, ..View::default() };
+            if !detach {
+                // Watch first, so the start of the answer is not missed.
+                let snap: Snapshot = hub.call("thread.watch", json!({ "thread_id": thread_id })).await?;
+                view.skip(&snap);
+            }
+            let turn_id = new_id();
+            let request = json!({ "thread_id": thread_id, "turn_id": turn_id, "prompt": prompt });
+            let _: Turn = hub.call("turn.send", request).await?;
+            if !detach {
+                return view.follow(&mut hub, Some(&turn_id)).await;
+            }
+        }
+        Command::Watch { thread, output } => {
+            let thread_id = find(&mut hub, "thread", &thread).await?;
+            let snap: Snapshot = hub.call("thread.watch", json!({ "thread_id": thread_id })).await?;
+            let mut view = View { output, ..View::default() };
+            view.replay(snap);
+            return view.follow(&mut hub, None).await;
+        }
+        Command::Approve { approval, deny, session } => {
+            let id = find(&mut hub, "approval", &approval).await?;
+            let decision = match (deny, session) {
+                (true, _) => Decision::Decline,
+                (_, true) => Decision::AcceptForSession,
+                _ => Decision::Accept,
+            };
+            let _: Value =
+                hub.call("approval.answer", json!({ "approval_id": id, "decision": decision })).await?;
+        }
+        Command::Stop { thread } => {
+            let id = find(&mut hub, "thread", &thread).await?;
+            let _: Value = hub.call("thread.stop", json!({ "thread_id": id })).await?;
+        }
+        Command::List => {
+            let threads: Vec<ThreadSummary> = hub.call("thread.list", json!({})).await?;
+            for t in threads {
+                let status = match &t.last_turn {
+                    _ if t.open_approvals > 0 => "needs approval",
+                    Some(turn) => turn.status.as_str(),
+                    None => "new",
+                };
+                let prompt = t.last_turn.map(|t| t.prompt).unwrap_or_default();
+                let first: String = prompt.lines().next().unwrap_or_default().chars().take(50).collect();
+                println!("{}  {status:14}  {}  {}", &t.thread.id[..8], clean(&t.thread.cwd), clean(&first));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn find(hub: &mut Client, kind: &str, prefix: &str) -> Result<String> {
+    hub.call("id.find", json!({ "kind": kind, "prefix": prefix })).await
+}
+
+async fn daemon(config: Config) -> Result<()> {
+    let filter =
+        tracing_subscriber::EnvFilter::try_from_env("AGENT_HUB_LOG").unwrap_or_else(|_| "info".into());
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    let home = config.home.clone();
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let hub = Hub::open(config).await?;
+    let (listener, address) = api::listen(&home).await?;
+    tracing::info!("listening on 127.0.0.1:{}", address.port);
+    let result = tokio::select! {
+        r = api::serve(listener, hub.clone(), address.token) => r,
+        r = tokio::signal::ctrl_c() => r.map_err(Into::into),
+        _ = term.recv() => Ok(()),
+        _ = hangup.recv() => Ok(()),
+    };
+    tracing::info!("stopping agents");
+    let _ = std::fs::remove_file(home.join(api::ADDRESS_FILE));
+    hub.shutdown().await;
+    result
+}
+
+/// Agents and commands can print terminal control codes, which must not reach the terminal.
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
+/// Prints a thread as it changes.
+#[derive(Default)]
+struct View {
+    output: bool,
+    /// Turns that were there before, which `send` does not show.
+    skipped: HashSet<String>,
+    kinds: HashMap<String, ItemKind>,
+    /// Items whose text was already printed as it streamed.
+    streamed: HashSet<String>,
+    /// The item being streamed on the current line.
+    open: Option<String>,
+}
+
+impl View {
+    fn skip(&mut self, snap: &Snapshot) {
+        self.skipped = snap.turns.iter().map(|t| t.id.clone()).collect();
+    }
+
+    fn replay(&mut self, snap: Snapshot) {
+        for turn in snap.turns {
+            println!("> {}", clean(&turn.prompt));
+            for item in snap.items.iter().filter(|i| i.turn_id == turn.id) {
+                self.item(item);
+                if item.status == ItemStatus::InProgress && !item.text.is_empty() {
+                    self.text(&item.id, &item.text);
+                }
+            }
+            for approval in snap.approvals.iter().filter(|a| a.turn_id == turn.id) {
+                self.approval(approval);
+            }
+            if turn.status.is_over() {
+                self.end(&turn);
+            }
+        }
+    }
+
+    /// Follows the thread, or only until `until` ends.
+    async fn follow(&mut self, hub: &mut Client, until: Option<&str>) -> Result<ExitCode> {
+        loop {
+            match hub.event().await?.event {
+                Event::Turn { turn } if self.skipped.contains(&turn.id) => {}
+                Event::Turn { turn } => {
+                    if turn.status == TurnStatus::Queued && until.is_none() {
+                        self.line();
+                        println!("> {}", clean(&turn.prompt));
+                    }
+                    if turn.status.is_over() {
+                        self.end(&turn);
+                        if until == Some(&turn.id) {
+                            let ok = turn.status == TurnStatus::Completed;
+                            return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+                        }
+                    }
+                }
+                Event::Item { item } if self.skipped.contains(&item.turn_id) => {}
+                Event::Item { item } => self.item(&item),
+                Event::Text { item_id, text } => self.text(&item_id, &text),
+                Event::Output { item_id, text } if self.output && self.kinds.contains_key(&item_id) => {
+                    self.text(&item_id, &text);
+                }
+                Event::Output { .. } => {}
+                Event::Approval { approval } => self.approval(&approval),
+                Event::Lagged => {
+                    self.line();
+                    anyhow::bail!("fell behind the daemon; run `hub watch` to catch up");
+                }
+            }
+        }
+    }
+
+    /// Ends a half-written line.
+    fn line(&mut self) {
+        if self.open.take().is_some() {
+            println!();
+        }
+    }
+
+    fn text(&mut self, id: &str, text: &str) {
+        let Some(kind) = self.kinds.get(id) else { return };
+        if *kind == ItemKind::Reasoning {
+            return;
+        }
+        if self.open.as_deref() != Some(id) {
+            self.line();
+            self.open = Some(id.to_owned());
+        }
+        self.streamed.insert(id.to_owned());
+        print!("{}", clean(text));
+        let _ = std::io::stdout().flush();
+    }
+
+    fn item(&mut self, item: &Item) {
+        let first = self.kinds.insert(item.id.clone(), item.kind).is_none();
+        let over = item.status != ItemStatus::InProgress;
+        match item.kind {
+            ItemKind::Reasoning => {}
+            ItemKind::Message => {
+                if over && !self.streamed.contains(&item.id) && !item.text.is_empty() {
+                    self.line();
+                    println!("{}", clean(&item.text));
+                } else if over && self.open.as_deref() == Some(&item.id) {
+                    self.line();
+                }
+            }
+            kind => {
+                if first {
+                    self.line();
+                    println!("[{}] {}", kind.as_str(), clean(&item.title));
+                    if kind == ItemKind::FileChange {
+                        println!("{}", clean(&item.text));
+                    }
+                }
+                let bad = matches!(item.exit_code, Some(1..) | Some(..=-1));
+                if over && (item.status != ItemStatus::Completed || bad) {
+                    self.line();
+                    let code = item.exit_code.map(|c| format!(", exit code {c}")).unwrap_or_default();
+                    println!("[{}] {}{code}", kind.as_str(), item.status.as_str());
+                }
+            }
+        }
+    }
+
+    fn approval(&mut self, a: &Approval) {
+        self.line();
+        if a.status == ApprovalStatus::Open {
+            println!("[approval needed] {}", clean(&a.detail));
+            if let Some(reason) = &a.reason {
+                println!("  {}", clean(reason));
+            }
+            println!("  hub approve {}   (or add --deny)", &a.id[..8]);
+        } else {
+            println!("[approval {}]", a.decision.map_or(a.status.as_str(), Decision::as_str));
+        }
+    }
+
+    fn end(&mut self, turn: &Turn) {
+        self.line();
+        if turn.status != TurnStatus::Completed {
+            println!("[turn {}]", turn.status.as_str());
+        }
+        if let Some(e) = &turn.error {
+            println!("  {}", clean(e));
+        }
+    }
+}

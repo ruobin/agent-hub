@@ -1,0 +1,170 @@
+//! The daemon's state: the store and one actor per thread in use.
+
+use crate::actor::{self, Reply, Request};
+use crate::codex::SessionConfig;
+use crate::model::*;
+use crate::store::{self, Store};
+use anyhow::{Context, Result, anyhow, bail};
+use std::collections::HashMap;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+pub const SNAPSHOT_TURNS: u32 = 20;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub struct Config {
+    pub home: PathBuf,
+    /// How long an agent stays open with nothing to do.
+    pub idle: Duration,
+    pub codex: SessionConfig,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        let home = match std::env::var_os("AGENT_HUB_HOME") {
+            Some(dir) => PathBuf::from(dir),
+            None => std::env::home_dir().context("no home folder")?.join(".agent-hub"),
+        };
+        let idle = match std::env::var("AGENT_HUB_IDLE_SECONDS") {
+            Ok(s) => s.parse().context("AGENT_HUB_IDLE_SECONDS must be a whole number")?,
+            Err(_) => 300,
+        };
+        Ok(Self {
+            home,
+            idle: Duration::from_secs(idle),
+            codex: SessionConfig {
+                program: std::env::var("AGENT_HUB_CODEX").unwrap_or_else(|_| "codex".into()),
+                env: Vec::new(),
+                stop_timeout: Duration::from_secs(10),
+            },
+        })
+    }
+
+    pub fn output_dir(&self) -> PathBuf {
+        self.home.join("output")
+    }
+}
+
+pub struct Hub {
+    pub store: Store,
+    config: Arc<Config>,
+    actors: Mutex<HashMap<String, mpsc::Sender<Request>>>,
+    /// Held for as long as the daemon runs, so a second one cannot start.
+    _lock: std::fs::File,
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+impl Hub {
+    pub async fn open(config: Config) -> Result<Arc<Self>> {
+        private_dir(&config.home).with_context(|| format!("cannot use {}", config.home.display()))?;
+        private_dir(&config.output_dir())?;
+        let lock = std::fs::File::create(config.home.join("lock"))?;
+        // A process being started holds a copy of the lock for a moment, so give it time to let go.
+        let mut tries = 20;
+        while lock.try_lock().is_err() {
+            tries -= 1;
+            if tries == 0 {
+                bail!("another agent-hub daemon is already using {}", config.home.display());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let store = Store::open(&config.home.join("hub.sqlite"))?;
+        let hub = Arc::new(Self { store, config: Arc::new(config), actors: Mutex::default(), _lock: lock });
+        // Actors settle what an earlier run left open, and send prompts that never went out.
+        for id in hub.store.read(|db, _| store::threads_with_open_turns(db)).await? {
+            hub.actor(&id).await?;
+        }
+        Ok(hub)
+    }
+
+    async fn actor(&self, thread_id: &str) -> Result<mpsc::Sender<Request>> {
+        let running = |actors: &HashMap<String, mpsc::Sender<Request>>| {
+            actors.get(thread_id).filter(|a| !a.is_closed()).cloned()
+        };
+        if let Some(actor) = running(&self.actors.lock().unwrap()) {
+            return Ok(actor);
+        }
+        let id = thread_id.to_owned();
+        let thread = self.store.read(move |db, _| store::thread(db, &id)).await?;
+        let thread = thread.ok_or_else(|| anyhow!("no thread {thread_id}"))?;
+        let mut actors = self.actors.lock().unwrap();
+        // Another request may have started it meanwhile.
+        if let Some(actor) = running(&actors) {
+            return Ok(actor);
+        }
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(actor::run(self.store.clone(), self.config.clone(), thread, rx));
+        actors.insert(thread_id.to_owned(), tx.clone());
+        Ok(tx)
+    }
+
+    async fn ask<T>(&self, thread_id: &str, request: impl FnOnce(Reply<T>) -> Request) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        let stopped = || anyhow!("the thread stopped; see the daemon's log");
+        self.actor(thread_id).await?.send(request(tx)).await.map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    pub async fn new_thread(&self, thread: Thread) -> Result<Thread> {
+        let cwd = Path::new(&thread.cwd);
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            bail!("{} is not an existing folder with a full path", thread.cwd);
+        }
+        self.store
+            .write(move |tx| {
+                store::add_thread(&tx.db, &thread)?;
+                Ok(thread)
+            })
+            .await
+    }
+
+    pub async fn send(&self, thread_id: &str, turn_id: String, prompt: String) -> Result<Turn> {
+        if prompt.trim().is_empty() {
+            bail!("the prompt is empty");
+        }
+        self.ask(thread_id, |reply| Request::Send { turn_id, prompt, reply }).await
+    }
+
+    pub async fn stop(&self, thread_id: &str) -> Result<()> {
+        self.ask(thread_id, |reply| Request::Stop { reply }).await
+    }
+
+    pub async fn answer(&self, approval_id: String, decision: Decision) -> Result<()> {
+        let id = approval_id.clone();
+        let found = self.store.read(move |db, _| store::approval(db, &id)).await?;
+        let (_, thread_id) = found.ok_or_else(|| anyhow!("no approval {approval_id}"))?;
+        self.ask(&thread_id, |reply| Request::Answer { approval_id, decision, reply }).await
+    }
+
+    pub async fn snapshot(&self, thread_id: String) -> Result<Snapshot> {
+        self.store.read(move |db, seq| store::snapshot(db, seq, &thread_id, SNAPSHOT_TURNS)).await
+    }
+
+    /// Ends every agent, marking turns in progress as interrupted.
+    pub async fn shutdown(&self) {
+        let actors: Vec<_> = self.actors.lock().unwrap().drain().map(|(_, a)| a).collect();
+        let mut waiting = Vec::new();
+        for actor in actors {
+            let (done, wait) = oneshot::channel();
+            if actor.send(Request::Shutdown { done }).await.is_ok() {
+                waiting.push(wait);
+            }
+        }
+        let all = async {
+            for wait in waiting {
+                let _ = wait.await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, all).await.is_err() {
+            tracing::warn!("some agents did not stop in time");
+        }
+    }
+}

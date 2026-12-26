@@ -1,0 +1,175 @@
+//! What the daemon stores and what clients see.
+
+use serde::{Deserialize, Serialize};
+
+/// An enum stored in SQLite and sent to clients under the same names.
+macro_rules! text_enum {
+    ($(#[$doc:meta])* $name:ident { $($variant:ident = $text:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name { $(#[serde(rename = $text)] $variant),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+
+        impl rusqlite::ToSql for $name {
+            fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                self.as_str().to_sql(a)
+            }
+        }
+
+        impl rusqlite::types::FromSql for $name {
+            fn column_result(v: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+                match v.as_str()? {
+                    $($text => Ok(Self::$variant),)+
+                    other => Err(rusqlite::types::FromSqlError::Other(
+                        format!("unknown {}: {other}", stringify!($name)).into(),
+                    )),
+                }
+            }
+        }
+    };
+}
+
+text_enum!(
+    /// What an agent may do without asking.
+    Access { ReadOnly = "read_only", Workspace = "workspace", Full = "full" }
+);
+text_enum!(TurnStatus {
+    Queued = "queued",
+    Starting = "starting",
+    Running = "running",
+    Completed = "completed",
+    Failed = "failed",
+    Interrupted = "interrupted",
+    NeedsReview = "needs_review",
+});
+text_enum!(ItemKind {
+    Message = "message",
+    Reasoning = "reasoning",
+    Command = "command",
+    FileChange = "file_change",
+    Other = "other",
+});
+text_enum!(ItemStatus {
+    InProgress = "in_progress",
+    Completed = "completed",
+    Failed = "failed",
+    Declined = "declined",
+    Interrupted = "interrupted",
+});
+text_enum!(ApprovalStatus { Open = "open", Answered = "answered", Expired = "expired" });
+text_enum!(Decision {
+    Accept = "accept",
+    AcceptForSession = "accept_for_session",
+    Decline = "decline",
+});
+
+impl TurnStatus {
+    pub fn is_over(self) -> bool {
+        !matches!(self, Self::Queued | Self::Starting | Self::Running)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub access: Access,
+    /// The provider's own ID, once it has one.
+    pub native_id: Option<String>,
+}
+
+/// One prompt and what came of it. The ID also identifies the prompt to the agent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Turn {
+    pub id: String,
+    pub thread_id: String,
+    pub prompt: String,
+    pub status: TurnStatus,
+    pub native_id: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Item {
+    pub id: String,
+    pub turn_id: String,
+    pub native_id: String,
+    pub kind: ItemKind,
+    pub status: ItemStatus,
+    /// The command, the changed paths, or a tool's name.
+    pub title: String,
+    pub text: String,
+    pub exit_code: Option<i64>,
+    /// File under `output/` holding a command's output.
+    pub output_file: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: String,
+    pub turn_id: String,
+    pub kind: ItemKind,
+    pub detail: String,
+    pub reason: Option<String>,
+    pub status: ApprovalStatus,
+    pub decision: Option<Decision>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Turn {
+        turn: Turn,
+    },
+    Item {
+        item: Item,
+    },
+    Text {
+        item_id: String,
+        text: String,
+    },
+    Output {
+        item_id: String,
+        text: String,
+    },
+    Approval {
+        approval: Approval,
+    },
+    /// The client fell behind and must watch the thread again.
+    Lagged,
+}
+
+/// An event with its place in the daemon's order. `seq` restarts with the daemon.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Envelope {
+    pub seq: u64,
+    pub thread_id: String,
+    pub event: Event,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub seq: u64,
+    pub thread: Thread,
+    pub turns: Vec<Turn>,
+    pub items: Vec<Item>,
+    pub approvals: Vec<Approval>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub thread: Thread,
+    pub last_turn: Option<Turn>,
+    pub open_approvals: u32,
+}
+
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}

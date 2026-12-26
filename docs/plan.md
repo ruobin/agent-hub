@@ -1,0 +1,115 @@
+# Plan
+
+Steps 1 and 2 come first. Then we measure and decide whether to go on.
+
+## Experiments
+
+Recovery rests on things we have read in the schema but not seen happen. These short checks
+use the real Codex CLI and a few small prompts, which count against the owner's Codex usage.
+
+| # | Question | If the answer is bad |
+|---|---|---|
+| E1 | Does `thread/read` return our `clientId` from a new process? | Match on turn ID, and use `needs_review` more often |
+| E2 | If Codex is killed right after `turn/start`, is the message saved before any work begins? | A missing message stays `needs_review` |
+| E3 | When the daemon is killed, does Codex exit? Do its commands? | Track and stop them ourselves |
+| E4 | How much memory does each `codex app-server` use when idle? | Share one process between threads |
+
+### Results
+
+Run on 2026-12-27 with `codex-cli 0.180.0` and `gpt-6-luna` on macOS. The scripts are in
+`experiments/`. They use the real Codex account.
+
+**E1: yes.** A new process returned the exact ID we sent.
+
+**E2: no unsafe case in 38 trials.** We stopped Codex between 0 and 4 seconds after sending a
+prompt that runs `touch marker`.
+
+| Our message in Codex's history | Trials | Command had run |
+|---|---|---|
+| Found | 17 | 6 |
+| Not found | 21 | 0 |
+
+- When Codex was force-killed, a new thread's message could be missing for up to 2.5 seconds
+  after sending, even after `turn/started`.
+- When its input was closed instead, as happens when a daemon dies, Codex saved the message in
+  all 4 trials that waited at least 50 ms, and exited within 0.3 seconds.
+- For a brand-new thread, "not found" can be the error `thread not loaded`.
+- This is good evidence, not proof. It covers one command on one Codex version, and cannot show
+  whether a model request had already been made.
+
+**E3: mostly clean.** Each command runs in its own process group.
+
+| How Codex is stopped | Its command |
+|---|---|
+| Daemon killed, or stdin closed | Stops |
+| SIGTERM to Codex's group | Stops |
+| SIGKILL to Codex's group | **Keeps running** |
+| `turn/interrupt` | **Keeps running** (4 of 4 trials) |
+| `turn/interrupt`, then `thread/backgroundTerminals/clean` | Stops (3 of 3) |
+
+**E4: about 100 MB per idle process.** Codex itself is about 74 MB; the rest is helpers from the
+owner's Codex plugins and MCP servers.
+
+| Setup | Total |
+|---|---|
+| One thread, before its first turn | 100–108 MB |
+| One thread, after a turn | about 125 MB |
+| Three threads sharing a process | 145–159 MB |
+
+Starting Codex and resuming a short thread took about 1.8 seconds. Long threads may take longer.
+
+## Step 1: Codex (done 2026-12-27)
+
+- [x] Run E1–E4
+- [x] Requests checked against the schema
+- [x] Replay tool and the recordings listed in [codex.md](codex.md#tests)
+- [x] Session, store and thread actor
+- [x] WebSocket API with a token
+- [x] CLI: `hub daemon`, `new`, `send`, `watch`, `approve`, `stop`, `list`
+
+A live check with real Codex passed all six parts: two threads at once, approval, stop (0.3 s, command
+gone), closing when idle, resuming with memory intact, and a clean shutdown. The daemon used 3.4 MB
+at start and 4.6 MB with two agents. That is a tiny workload, not the go/no-go test.
+
+**Known gap:** if Codex itself is killed, a command it was running can survive. Step 2 covers this.
+
+## Step 2: Crash recovery
+
+- [ ] Startup recovery, as in [recovery.md](recovery.md)
+- [ ] Record agent processes, and stop leftovers and their commands
+- [ ] Fake agent that counts the prompts it receives
+- [ ] Tests for crash points C1–C7
+- [ ] One live test: kill the daemon mid-turn with real Codex
+
+**Done when** C1–C7 pass 20 times in a row.
+
+## Go/no-go
+
+Run the same work through agent-hub and T3 Code on the same Mac: 10 threads, 2 active, using
+the fake agent where possible.
+
+| Measure | Continue if |
+|---|---|
+| Daemon memory footprint | Under 60 MB, and under a fifth of T3's server |
+| Disk writes | Under 5 times the size of the streamed text |
+| Lost prompts, or commands run twice | None |
+| Stop | Under 1 second when the agent responds |
+
+The targets are proposals, not predictions. T3's server also does far more, so a lower number
+shows what this design costs, not that T3 is badly built. Agent processes are measured
+separately, since Rust cannot shrink them.
+
+**If the memory or recovery targets fail, stop,** and put the effort into T3 Code upstream.
+
+## Later
+
+3. **Claude.** The riskiest adapter. T3 uses Anthropic's TypeScript SDK; we would drive the
+   `claude` CLI directly with `--input-format stream-json --output-format stream-json`.
+   Approvals are the unknown. First thing to try: `--permission-prompt-tool` pointed at our
+   own MCP server. T3's Claude recordings are at SDK level, so we must make our own.
+4. **ACP.** One adapter for several agents, such as Kiro and fx, using the
+   `agent-client-protocol` crate.
+5. **Delegation.** An MCP server with `delegate_task`, `thread_read` and `thread_wait`, with
+   limits on depth and on how many agents run at once.
+6. **Git worktrees,** so agents working in one repository don't overwrite each other.
+7. **GPUI app,** a window fed by a local WebSocket, as in `gpui-trading-desk`.

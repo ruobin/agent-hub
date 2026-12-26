@@ -1,0 +1,41 @@
+[package]
+name = "agent-hub"
+version = "0.1.0"
+edition = "2024"
+description = "A local daemon that runs coding agents side by side"
+publish = false
+default-run = "hub"
+
+[lib]
+name = "agent_hub"
+
+[[bin]]
+name = "hub"
+path = "src/main.rs"
+
+# Plays back a recorded Codex session. Used by the tests.
+[[bin]]
+name = "codex-replay"
+path = "src/bin/codex_replay.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+nix = { version = "0.32", default-features = false, features = ["signal"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "0.30"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
