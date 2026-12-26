@@ -103,7 +103,7 @@ pub async fn find_prompt(codex: &Codex, thread: &Thread, message_id: &str) -> Re
     loop {
         tries += 1;
         let mut link = codex.connect().await?;
-        let read = timeout(READ_TIMEOUT, link.call("thread/read", protocol::read_thread(native_id))).await;
+        let read = timeout(READ_TIMEOUT, look_for(&mut link, native_id, message_id)).await;
         // Another thread may have brought the process down, which says nothing about this one.
         let again = tries == 1 && link.is_closed();
         link.release().await;
@@ -111,11 +111,24 @@ pub async fn find_prompt(codex: &Codex, thread: &Thread, message_id: &str) -> Re
             continue;
         }
         return match read.context("Codex took over 60 seconds to read its history")? {
-            Ok(reply) => protocol::find_prompt(&reply["thread"], message_id),
+            Ok(found) => Ok(found),
             Err(e) if e.to_string().contains("thread not loaded") => Ok(Found::NoThread),
             Err(e) => Err(e),
         };
     }
+}
+
+async fn look_for(link: &mut Link, native_id: &str, message_id: &str) -> Result<Found> {
+    // Ours is normally the last turn, and a long thread's full history can be over 100 MB.
+    let newest = link.call("thread/turns/list", protocol::newest_turn(native_id)).await;
+    if let Ok(found @ Found::Turn { .. }) =
+        newest.and_then(|reply| protocol::find_prompt(&reply["data"], message_id))
+    {
+        return Ok(found);
+    }
+    // Only the full history can show that a prompt is absent, which may lead to sending it again.
+    let reply = link.call("thread/read", protocol::read_thread(native_id)).await?;
+    protocol::find_prompt(&reply["thread"]["turns"], message_id)
 }
 
 impl Session {

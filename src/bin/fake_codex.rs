@@ -119,6 +119,17 @@ fn main() {
             }
             "thread/resume" if fake.history(thread).is_none() => say(missing),
             "thread/resume" => say(json!({ "id": id, "result": { "thread": { "id": thread } } })),
+            "thread/turns/list" => {
+                fake.log("lists", thread);
+                let last = fake.history(thread).and_then(|t| t.as_array().unwrap().last().cloned());
+                let last = last.filter(|_| fake.mode() == "finish");
+                say(json!({ "id": id, "result": { "data": last.map_or(vec![], |t| vec![t]) } }));
+            }
+            "thread/read" if fake.mode() == "long history" => {
+                let turns = fake.history(thread).unwrap();
+                let thread = json!({ "turns": turns, "preview": "x".repeat(70 << 20) });
+                say(json!({ "id": id, "result": { "thread": thread } }));
+            }
             "thread/read" if fake.mode() == "unreadable" => {
                 say(json!({ "id": id, "error": { "message": "the history is damaged" } }));
             }

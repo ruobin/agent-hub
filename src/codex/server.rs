@@ -17,7 +17,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-const MAX_LINE: u64 = 64 * 1024 * 1024;
+/// The full history of a long thread is one line. We saw 124 MB.
+const MAX_LINE: u64 = 512 * 1024 * 1024;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to keep reading after Codex has exited.
@@ -142,7 +143,7 @@ impl Codex {
                 let mut buf = Vec::new();
                 let line = match (&mut stdout).take(MAX_LINE).read_until(b'\n', &mut buf).await {
                     Ok(0) | Err(_) => break,
-                    Ok(n) if n as u64 == MAX_LINE => Err(anyhow!("Codex sent a line over 64 MB")),
+                    Ok(n) if n as u64 == MAX_LINE => Err(anyhow!("Codex sent a line over 512 MB")),
                     Ok(_) if buf.iter().all(u8::is_ascii_whitespace) => continue,
                     Ok(_) => serde_json::from_slice(&buf).context("Codex sent a line that is not JSON"),
                 };

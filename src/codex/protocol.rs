@@ -36,6 +36,8 @@ pub fn open_thread(t: &Thread) -> (&'static str, Value) {
         None => ("thread/start", p.into()),
         Some(id) => {
             p.insert("threadId".into(), json!(id));
+            // Otherwise Codex sends the whole history, which we already have.
+            p.insert("excludeTurns".into(), json!(true));
             ("thread/resume", p.into())
         }
     }
@@ -45,9 +47,14 @@ pub fn read_thread(thread: &str) -> Value {
     json!({ "threadId": thread, "includeTurns": true })
 }
 
-/// Looks for our prompt in a `thread/read` answer.
-pub fn find_prompt(thread: &Value, message_id: &str) -> Result<Found> {
-    let turns = thread["turns"].as_array().context("Codex sent no turns")?;
+/// A thread's last turn. An empty answer does not prove that there is none: see experiment E9.
+pub fn newest_turn(thread: &str) -> Value {
+    json!({ "threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": "full" })
+}
+
+/// Looks for our prompt in a list of turns.
+pub fn find_prompt(turns: &Value, message_id: &str) -> Result<Found> {
+    let turns = turns.as_array().context("Codex sent no turns")?;
     for turn in turns {
         let items = turn["items"].as_array().context("Codex sent a turn without items")?;
         if items.iter().any(|i| i["type"] == "userMessage" && i["clientId"] == message_id) {

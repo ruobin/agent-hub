@@ -94,6 +94,7 @@ for line in sys.stdin:
     elif m == "thread/read":
         turns = load(t)
         ok({"thread": opened(t, "/tmp", turns if p.get("includeTurns") else [])["thread"]}) if turns is not None else no("thread not loaded: " + t)
+    elif m == "thread/turns/list": ok({"data": (load(t) or [])[-1:], "nextCursor": None})
     elif m == "turn/start": threading.Thread(target=turn, args=(i, p), daemon=True).start()
     elif m == "turn/interrupt": log("stop"); stops[p["turnId"]].set(); ok({})
     elif m == "thread/backgroundTerminals/clean": ok({})

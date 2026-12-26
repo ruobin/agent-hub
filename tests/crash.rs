@@ -389,3 +389,15 @@ async fn a_subagents_approval_reaches_the_thread_that_started_it() {
     c.thread = other;
     assert!(c.snapshot().await.approvals.is_empty());
 }
+
+#[tokio::test]
+async fn an_empty_list_of_turns_does_not_mean_the_prompt_was_lost() {
+    let mut c = Crash::new("stop halfway", "").await;
+    c.send(&new_id()).await.unwrap();
+    c.until("text", |s| !s.items.is_empty()).await;
+    // In this mode the list is empty, and the full history is a 70 MB line.
+    c.mode("long history");
+    c.crash();
+    c.over(TurnStatus::Interrupted).await;
+    assert_eq!((c.log("lists").len(), c.counts()), (1, (1, 1)));
+}

@@ -35,6 +35,7 @@ fn allows(file: &str, word: &str) -> bool {
 fn requests_match_the_schema() {
     check("InitializeParams", &initialize());
     check("TurnStartParams", &start_turn("t", "m", "hi", Some("low")));
+    check("ThreadTurnsListParams", &newest_turn("t"));
     check("ThreadReadParams", &read_thread("t"));
     check("ThreadUnsubscribeParams", &unsubscribe("t"));
     check("TurnInterruptParams", &interrupt("t", "u"));

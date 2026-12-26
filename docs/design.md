@@ -93,7 +93,8 @@ first turn, so a client can retry safely.
 **There is no event log.** A client gets a snapshot, then every later change. If it disconnects or
 falls behind, it takes a new snapshot.
 
-**Text is appended.** Deltas are grouped and written as chunks about every 100 ms. When an
+**Text is appended.** Clients get it every 100 ms, and it is saved within 2 seconds, or sooner if anything else is
+saved or read. So a daemon crash can lose up to 2 seconds of an unfinished message, unless Codex kept it. When an
 item completes, one transaction saves the final text and deletes its chunks.
 
 **Command output goes to files,** capped at 8 MB per command: we keep the first 1 MB and the
@@ -109,7 +110,7 @@ Every queue is bounded.
 - **Agent faster than disk:** we stop reading its stdout, the pipe fills, and it waits. All threads
   wait together, since they share the pipe.
 - **Client too slow:** we drop its subscription and tell it to reload. It never slows an agent.
-- **Oversized line:** a protocol line over 64 MB ends the process with an error.
+- **Oversized line:** a protocol line over 512 MB ends the process with an error.
 
 ## Security
 
@@ -142,5 +143,16 @@ seconds.
 **Subagents.** Their approvals go to the thread that started them, found through `parentThreadId`. This is
 tested only with the pretend Codex, because the real one did not start a subagent when asked.
 
-Long threads still need checking, because
-[T3 users saw 20–60 seconds](https://github.com/pingdotgg/t3code/issues/42123) to resume one.
+**Long threads resume in about a second.** By default Codex answers a resume with the whole history: up to
+124 MB for the owner's longest threads. We set `excludeTurns`, since we have our own copy. Measured on
+copies, without a login or MCP servers (`experiments/e8_long_resume.py`):
+
+| Saved thread (compressed) | Resume | Default answer | Codex memory after |
+|---|---|---|---|
+| 17 MB | 0.45 s | 8 MB | 165 MB |
+| 30 MB | 0.04 s | 30 MB | 46 MB |
+| 121 MB | 0.12 s | 124 MB | 73 MB |
+| 132 MB | 0.98 s | 77 MB | 359 MB |
+
+Each was measured once. The model's own time to read a long thread comes on top.
+[T3 users saw 20–60 seconds](https://github.com/pingdotgg/t3code/issues/42123) in all.

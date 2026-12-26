@@ -5,10 +5,11 @@ use crate::process::ProcessId;
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Each entry takes the database one version further. Never change one that has shipped.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
@@ -50,7 +51,13 @@ INSERT OR IGNORE INTO process SELECT pid, started FROM agent_process;
 DROP TABLE agent_process;
 ALTER TABLE process RENAME TO agent_process;
 ",
+    // Only unfinished items have chunks, so the table stays small, and an index doubled the writes.
+    "DROP INDEX chunk_by_item;",
 ];
+
+/// Streamed text is shown at once, but may wait this long to be saved.
+const SAVE_TEXT_AFTER: Duration = Duration::from_secs(2);
+const MAX_UNSAVED: usize = 64 * 1024;
 
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
@@ -58,6 +65,8 @@ struct Worker {
     conn: Connection,
     seq: u64,
     events: broadcast::Sender<Envelope>,
+    /// Streamed text, by item. Any other write saves it too, and any read saves it first.
+    unsaved: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -70,6 +79,55 @@ pub struct Store {
 pub struct Tx<'a> {
     pub db: rusqlite::Transaction<'a>,
     events: Vec<(String, Event)>,
+}
+
+/// Streamed pieces: sent out at once, and saved a little later.
+#[derive(Default)]
+pub struct Stream {
+    text: Vec<(String, String)>,
+    events: Vec<(String, Event)>,
+}
+
+impl Stream {
+    pub fn text(&mut self, thread_id: &str, item_id: String, text: String) {
+        self.text.push((item_id.clone(), text.clone()));
+        self.emit(thread_id, Event::Text { item_id, text });
+    }
+
+    /// For what is not kept in the database.
+    pub fn emit(&mut self, thread_id: &str, event: Event) {
+        self.events.push((thread_id.to_owned(), event));
+    }
+}
+
+impl Worker {
+    fn write<T>(&mut self, f: impl FnOnce(&mut Tx) -> Result<T>) -> Result<T> {
+        let (out, events) = {
+            let mut tx = Tx { db: self.conn.transaction()?, events: Vec::new() };
+            // First, because finishing an item deletes its chunks.
+            for (item_id, text) in &self.unsaved {
+                let sql = "INSERT INTO item_chunk (item_id, text) VALUES (?1, ?2)";
+                tx.db.execute(sql, [item_id, text])?;
+            }
+            let out = f(&mut tx)?;
+            tx.db.commit()?;
+            (out, tx.events)
+        };
+        self.unsaved.clear();
+        self.send(events);
+        Ok(out)
+    }
+
+    fn save_text(&mut self) -> Result<()> {
+        if self.unsaved.is_empty() { Ok(()) } else { self.write(|_| Ok(())) }
+    }
+
+    fn send(&mut self, events: Vec<(String, Event)>) {
+        for (thread_id, event) in events {
+            self.seq += 1;
+            let _ = self.events.send(Envelope { seq: self.seq, thread_id, event });
+        }
+    }
 }
 
 impl Store {
@@ -87,10 +145,13 @@ impl Store {
         }
         let (events, _) = broadcast::channel(4096);
         let (jobs, mut queue) = mpsc::channel::<Job>(256);
-        let mut worker = Worker { conn, seq: 0, events: events.clone() };
+        let mut worker = Worker { conn, seq: 0, events: events.clone(), unsaved: Vec::new() };
         std::thread::Builder::new().name("store".into()).spawn(move || {
             while let Some(job) = queue.blocking_recv() {
                 job(&mut worker);
+            }
+            if let Err(e) = worker.save_text() {
+                tracing::error!("could not save the last text: {e:#}");
             }
         })?;
         Ok(Self { jobs, events })
@@ -116,17 +177,38 @@ impl Store {
         &self,
         f: impl FnOnce(&mut Tx) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.run(move |w| {
-            let mut tx = Tx { db: w.conn.transaction()?, events: Vec::new() };
-            let out = f(&mut tx)?;
-            tx.db.commit()?;
-            for (thread_id, event) in tx.events {
-                w.seq += 1;
-                let _ = w.events.send(Envelope { seq: w.seq, thread_id, event });
-            }
-            Ok(out)
-        })
-        .await
+        self.run(move |w| w.write(f)).await
+    }
+
+    pub async fn stream(&self, f: impl FnOnce(&mut Stream) -> Result<()> + Send + 'static) -> Result<()> {
+        let first = self
+            .run(move |w| {
+                let mut stream = Stream::default();
+                f(&mut stream)?;
+                let first = w.unsaved.is_empty() && !stream.text.is_empty();
+                for (item_id, text) in stream.text {
+                    match w.unsaved.iter_mut().find(|(id, _)| *id == item_id) {
+                        Some((_, all)) => all.push_str(&text),
+                        None => w.unsaved.push((item_id, text)),
+                    }
+                }
+                w.send(stream.events);
+                if w.unsaved.iter().map(|(_, text)| text.len()).sum::<usize>() > MAX_UNSAVED {
+                    w.save_text()?;
+                }
+                Ok(first)
+            })
+            .await?;
+        if first {
+            let store = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(SAVE_TEXT_AFTER).await;
+                if let Err(e) = store.run(Worker::save_text).await {
+                    tracing::error!("could not save streamed text: {e:#}");
+                }
+            });
+        }
+        Ok(())
     }
 
     /// `f` also gets the number of the last event, which the data it reads already includes.
@@ -134,7 +216,11 @@ impl Store {
         &self,
         f: impl FnOnce(&Connection, u64) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.run(move |w| f(&w.conn, w.seq)).await
+        self.run(move |w| {
+            w.save_text()?;
+            f(&w.conn, w.seq)
+        })
+        .await
     }
 }
 
@@ -166,12 +252,6 @@ impl Tx<'_> {
             self.db.execute("DELETE FROM item_chunk WHERE item_id = ?1", [&i.id])?;
         }
         self.emit(thread_id, Event::Item { item: i.clone() });
-        Ok(())
-    }
-
-    pub fn append_text(&mut self, thread_id: &str, item_id: &str, text: String) -> Result<()> {
-        self.db.execute("INSERT INTO item_chunk (item_id, text) VALUES (?1, ?2)", [item_id, &text])?;
-        self.emit(thread_id, Event::Text { item_id: item_id.to_owned(), text });
         Ok(())
     }
 
@@ -377,5 +457,47 @@ pub fn find_id(db: &Connection, table: &str, prefix: &str) -> Result<String> {
         Ok([id]) if !prefix.is_empty() => Ok(id),
         Err(v) if v.is_empty() => Err(anyhow!("no {table} starts with \"{prefix}\"")),
         _ => Err(anyhow!("more than one {table} starts with \"{prefix}\"")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn text_is_shown_at_once_and_saved_soon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = Store::open(&path).unwrap();
+        let mut events = store.subscribe();
+        let on_disk = || {
+            let sql = "SELECT count(*), coalesce(group_concat(text, '|' ORDER BY seq), '') FROM item_chunk";
+            let db = Connection::open(&path).unwrap();
+            db.query_row(sql, [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap()
+        };
+        for piece in ["a", "b"] {
+            store
+                .stream(move |s| {
+                    s.text("t", "i".into(), piece.into());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(matches!(events.recv().await.unwrap().event, Event::Text { text, .. } if text == piece));
+        }
+        assert_eq!(on_disk().0, 0);
+        tokio::time::sleep(SAVE_TEXT_AFTER + Duration::from_millis(300)).await;
+        assert_eq!(on_disk(), (1, "ab".into()));
+
+        // A failed write keeps it, and a read includes it without waiting.
+        let more = |s: &mut Stream| {
+            s.text("t", "i".into(), "c".into());
+            Ok(())
+        };
+        store.stream(more).await.unwrap();
+        assert!(store.write(|_| Err::<(), _>(anyhow!("no"))).await.is_err());
+        assert_eq!(on_disk().0, 1);
+        store.read(|_, _| Ok(())).await.unwrap();
+        assert_eq!(on_disk(), (2, "ab|c".into()));
     }
 }

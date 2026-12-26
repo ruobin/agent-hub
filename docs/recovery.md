@@ -55,8 +55,10 @@ Prompts wait until step 1 is done, for every thread.
 "Odd" means the old processes may still be running, we have items from the turn, the prompt was already
 sent twice, or a thread that had earlier turns has vanished from Codex.
 
-To look, we start Codex, call `thread/read` with `includeTurns`, and search for a
-`userMessage` whose `clientId` is our turn ID.
+To look, we ask Codex for the thread's newest turn and search it for a `userMessage` whose `clientId` is
+our turn ID. If it is not there, we read the full history before calling it absent. **An empty list of
+turns proves nothing:** on copies of old threads, Codex listed no turns and reported no error, while the
+full history had them.
 
 **Why resending is safe enough.** In [experiment E2](plan.md#results), no command ever ran while the
 message was missing, in 21 such cases. The owner agreed to this on 2026-12-27. It is evidence, not

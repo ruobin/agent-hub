@@ -89,6 +89,9 @@ was left running, and every turn was settled without needing review.
 | Codex, up to 1.5 s after sending | Sent again, then completed |
 | Codex, while its command ran | `interrupted`, command stopped |
 
+A later run also passed 11 of 11, but the three earliest daemon kills ended as `interrupted`, because Codex
+had saved the prompt before it exited. Both outcomes are correct.
+
 ## Go/no-go
 
 Run the same work through agent-hub and T3 Code on the same Mac: 10 threads, 2 active, using
@@ -111,13 +114,14 @@ separately, since Rust cannot shrink them.
 
 `experiments/bench.py hub` and `bench.py t3`, against the same pretend Codex (`bench_codex.py`), with no
 client attached. T3 ran its production bundle with only Codex enabled. Each ran three times or more;
-agent-hub's numbers are from the two runs after it moved to one shared process.
+agent-hub's numbers are from the last three runs, after it moved to one shared process and saved text less
+often.
 
 | Measure | agent-hub | T3 Code | Target |
 |---|---|---|---|
 | Server memory, 10 threads open | 5 MB | 352–369 MB | Met |
-| Written per byte of streamed text | 228–235 | 396–480 | **Missed** |
-| Written per byte of command output | 1.4 | 4.5–4.7 | Met |
+| Written per byte of streamed text | 23–30 | 396–480 | **Missed** |
+| Written per byte of command output | 1.2–1.3 | 4.5–4.7 | Met |
 | Prompts lost or repeated | 0 | 0 | Met |
 | Stop | under 0.03 s | 0.02–0.18 s | Met |
 | CPU while 2 threads stream text | 0.4–0.5% | 5–8% | none set |
@@ -138,8 +142,9 @@ Codex settles at 343–360 MB but goes higher for a few seconds after several tu
 `experiments/live_shared.py` checks sharing against real Codex: ten threads in one process, stopping one
 of two running commands, and killing Codex under two turns.
 
-**Text writes** miss the target because we save every 100 ms, and each save rewrites whole 4 KB pages. It
-came to 3.5 MB over 20 seconds with two threads streaming.
+**Text writes** still miss the target, after a ninefold cut. We used to save every 100 ms, which wrote 217–235
+bytes per byte of text. Saving every 2 seconds brought it to 0.4–0.5 MB for 20 seconds with two threads
+streaming. SQLite writes whole 4 KB pages, so slow text cannot get near 5 without waiting much longer.
 
 ## Later
 

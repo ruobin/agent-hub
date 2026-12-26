@@ -537,10 +537,10 @@ impl Actor {
         let (thread_id, outputs, dir) =
             (self.thread.id.clone(), self.outputs.clone(), self.config.output_dir());
         self.store
-            .write(move |tx| {
+            .stream(move |stream| {
                 for (item_id, piece) in pieces {
                     match piece {
-                        Piece::Text(text) => tx.append_text(&thread_id, &item_id, text)?,
+                        Piece::Text(text) => stream.text(&thread_id, item_id, text),
                         Piece::Output(text) => {
                             let mut files = outputs.lock().unwrap();
                             if !files.contains_key(&item_id) {
@@ -548,7 +548,7 @@ impl Actor {
                                 files.insert(item_id.clone(), file);
                             }
                             files.get_mut(&item_id).expect("just added").write(text.as_bytes())?;
-                            tx.emit(&thread_id, Event::Output { item_id, text });
+                            stream.emit(&thread_id, Event::Output { item_id, text });
                         }
                     }
                 }
