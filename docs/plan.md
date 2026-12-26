@@ -148,10 +148,8 @@ streaming. SQLite writes whole 4 KB pages, so slow text cannot get near 5 withou
 
 ## Later
 
-3. **Claude.** The riskiest adapter. T3 uses Anthropic's TypeScript SDK; we would drive the
-   `claude` CLI directly with `--input-format stream-json --output-format stream-json`.
-   Approvals are the unknown. First thing to try: `--permission-prompt-tool` pointed at our
-   own MCP server. T3's Claude recordings are at SDK level, so we must make our own.
+3. **Claude.** The experiments are done, and approvals work without an MCP server of our own. See
+   [claude.md](claude.md). First give each thread a provider, since the core now calls Codex directly.
 4. **ACP.** One adapter for several agents, such as Kiro and fx, using the
    `agent-client-protocol` crate.
 5. **Delegation.** An MCP server with `delegate_task`, `thread_read` and `thread_wait`, with
