@@ -37,8 +37,8 @@ hub (CLI) ──WebSocket, 127.0.0.1──> hub daemon
                                      ├─ API: commands in, events out
                                      ├─ thread actor (one per active thread)
                                      ├─ store: one SQLite writer thread
-                                     └─ session (one per active thread)
-                                          └─ codex app-server, own process group
+                                     ├─ session (one per active thread)
+                                     └─ codex app-server, one process shared by all sessions
 ```
 
 One crate and one binary, `hub`. `hub daemon` runs the server; the other subcommands
@@ -48,8 +48,9 @@ are clients.
   events one at a time, so a thread needs no locks.
 - **Store.** One OS thread owns the only SQLite connection, for reads too. That keeps a snapshot
   and the events after it in exact order. Add a read connection only if measurements call for it.
-- **Session.** Owns one agent process. Separate tasks read stdout, write stdin and drain
-  stderr, so a flood of output cannot block a Stop.
+- **Session.** One thread's use of the agent process.
+- **Server** (`src/codex/server.rs`). Owns the process, passes each message to its thread, and records
+  what is running. Separate tasks read stdout, write stdin and drain stderr.
 - **Adapter.** Translates one provider's protocol. The core reads declared capabilities
   and never checks a provider's name.
 
@@ -60,7 +61,7 @@ are clients.
 | Thread | One conversation, tied to a provider and a folder |
 | Turn | One prompt and everything the agent does until it stops |
 | Item | One piece of a turn: a message, reasoning, a command, a file change |
-| Session | A live agent process serving a thread |
+| Session | A thread open at a live agent process |
 
 ## Adapter interface
 
@@ -82,7 +83,7 @@ Everything lives in `~/.agent-hub`, readable only by the owner. SQLite runs in W
 | `item` | Type, status, final text, name of its output file |
 | `item_chunk` | Streaming text not yet folded into its item |
 | `approval` | The question, its status, the answer |
-| `agent_process` | PID and start time of each agent process and what it started |
+| `agent_process` | PID and start time of the agent process and what it started |
 
 **A turn's ID is also its message ID** at the agent. Sending a prompt again creates a new turn.
 
@@ -105,9 +106,10 @@ transaction before it is sent. So `queued` always means "never sent".
 
 Every queue is bounded.
 
-- **Agent faster than disk:** we stop reading its stdout, the pipe fills, and it waits.
+- **Agent faster than disk:** we stop reading its stdout, the pipe fills, and it waits. All threads
+  wait together, since they share the pipe.
 - **Client too slow:** we drop its subscription and tell it to reload. It never slows an agent.
-- **Oversized line:** a protocol line over 64 MB ends the session with an error.
+- **Oversized line:** a protocol line over 64 MB ends the process with an error.
 
 ## Security
 
@@ -123,9 +125,22 @@ Every queue is bounded.
 `tokio`, `serde`, `serde_json`, `rusqlite` (bundled SQLite), `axum`, `tokio-tungstenite`, `clap`,
 `anyhow`, `tracing`, `uuid`, `nix`.
 
-## One process per thread
+## One process for all threads
 
-Each thread in use has its own Codex process, so a crash or a forced stop affects only that thread. It
-costs about 100 MB each, so a process closes after 5 idle minutes. In the live check, a short thread
-came back and answered in 3.6 seconds. Long threads still need checking, because
-[T3 users saw 20–60 seconds](https://github.com/pingdotgg/t3code/issues/42123).
+All threads share one Codex process. It starts when the first thread needs it and closes when the last
+one lets go. We first gave each thread its own, which cost 108–128 MB each. Ten threads in one process
+use about 350 MB in total ([results](plan.md#results-2026-12-27)).
+
+A thread lets go after 5 idle minutes. We stop its commands and send `thread/unsubscribe`, so Codex can
+unload it. In experiment E7, unloading four of five threads freed about 110 MB, and an unloaded thread
+could be resumed at once.
+
+**The cost is isolation.** If Codex dies, every running turn is cut off, and each is settled as in
+[recovery.md](recovery.md). We also end Codex ourselves, for everyone, if a turn will not stop within 10
+seconds.
+
+**Subagents.** Their approvals go to the thread that started them, found through `parentThreadId`. This is
+tested only with the pretend Codex, because the real one did not start a subagent when asked.
+
+Long threads still need checking, because
+[T3 users saw 20–60 seconds](https://github.com/pingdotgg/t3code/issues/42123) to resume one.

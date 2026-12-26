@@ -32,14 +32,14 @@ Step 2 matters most. A turn still marked `queued` was certainly never sent.
 
 ## After a daemon crash
 
-On startup, for each thread with unfinished turns or recorded processes:
+On startup:
 
-1. Wait up to 2 seconds for its old processes to exit, then stop any that remain. Codex normally exits
-   by itself within a second. A process counts as ours only if its PID **and start time** both match,
-   because the system reuses PIDs.
+1. Wait up to 2 seconds for the old Codex and its commands to exit, then stop any that remain. Codex
+   normally exits by itself within a second. A process counts as ours only if its PID **and start time**
+   both match, because the system reuses PIDs.
 2. Settle each unfinished turn using the table below. Open approvals expire with the turn.
 
-Other threads can be used meanwhile. New prompts for this thread wait.
+Prompts wait until step 1 is done, for every thread.
 
 | What we find | What we do |
 |---|---|
@@ -70,8 +70,8 @@ the daemon is restarted forever.
 
 ## After an agent crash
 
-If only the Codex process dies, the daemon settles that thread the same way, at once. Other threads are
-unaffected.
+If only the Codex process dies, every thread with a running turn is settled the same way, at once. All
+of them ask one new process. A thread that was still opening tries once more.
 
 A killed Codex leaves its commands running, and they lose the link to their parent. So while a command
 runs, we record everything below Codex: 0.3 seconds after it starts, then every 10 seconds. **A process
@@ -90,6 +90,9 @@ the pipe open.
 4. If Codex is still alive after 3 seconds, list its descendants, then SIGKILL Codex and each of
    them. Commands have their own process groups, so killing Codex's group alone misses them.
 5. Mark the turn `interrupted`.
+
+Steps 3 and 4 also cut off other threads' turns, because they share the process. Those are settled as
+above.
 
 For a normal shutdown, close Codex's stdin. It saves its history and stops its commands.
 

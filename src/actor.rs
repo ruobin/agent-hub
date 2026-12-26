@@ -1,11 +1,11 @@
 //! The only task that changes a thread. It takes requests and agent events one at a time.
 
 use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem, Found};
-use crate::codex;
+use crate::codex::{self, Codex};
 use crate::hub::Config;
 use crate::model::*;
 use crate::output::OutputFile;
-use crate::process::{self, crash_point};
+use crate::process::crash_point;
 use crate::store::{self, Store};
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
@@ -16,13 +16,10 @@ use tokio::time::{Instant, sleep_until};
 
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
 const FLUSH_BYTES: usize = 32 * 1024;
-/// A command needs a moment to start before it can be recorded, and may start others later.
-const RECORD_AFTER: Duration = Duration::from_millis(300);
-const RECORD_EVERY: Duration = Duration::from_secs(10);
-/// How long an agent gets to save its history and exit after its daemon dies. Codex needs about 0.3 s.
-const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// A prompt that was lost once is sent again. Lost twice, it may be what kills the agent.
 const MAX_ATTEMPTS: i64 = 2;
+/// Codex may die while opening a thread because of another thread, so try again once.
+const MAX_STARTS: u32 = 2;
 
 pub type Reply<T> = oneshot::Sender<Result<T>>;
 
@@ -54,10 +51,13 @@ enum Piece {
 struct Actor {
     store: Store,
     config: Arc<Config>,
+    codex: Arc<Codex>,
     thread: Thread,
     agent: Option<AgentHandle>,
     /// The agent has opened the thread and can take a prompt.
     ready: bool,
+    /// Attempts since an agent last opened the thread.
+    starts: u32,
     turn: Option<Turn>,
     /// This turn's items, by the agent's ID.
     items: HashMap<String, Item>,
@@ -69,20 +69,26 @@ struct Actor {
     piece_bytes: usize,
     flush_at: Instant,
     idle_at: Instant,
-    /// When to next record what the agent has running.
-    record_at: Option<Instant>,
     stopping: Vec<Reply<()>>,
     stop_requested: bool,
 }
 
 /// Runs until shut down, or until storage fails. The hub then starts a fresh one when needed.
-pub async fn run(store: Store, config: Arc<Config>, thread: Thread, mut requests: mpsc::Receiver<Request>) {
+pub async fn run(
+    store: Store,
+    config: Arc<Config>,
+    codex: Arc<Codex>,
+    thread: Thread,
+    mut requests: mpsc::Receiver<Request>,
+) {
     let mut actor = Actor {
         store,
         config,
+        codex,
         thread,
         agent: None,
         ready: false,
+        starts: 0,
         turn: None,
         items: HashMap::new(),
         outputs: Arc::default(),
@@ -91,7 +97,6 @@ pub async fn run(store: Store, config: Arc<Config>, thread: Thread, mut requests
         piece_bytes: 0,
         flush_at: Instant::now(),
         idle_at: Instant::now(),
-        record_at: None,
         stopping: Vec::new(),
         stop_requested: false,
     };
@@ -120,7 +125,8 @@ impl Actor {
         &mut self,
         requests: &mut mpsc::Receiver<Request>,
     ) -> Result<Option<oneshot::Sender<()>>> {
-        self.settle("agent-hub stopped during this turn", EXIT_GRACE).await?;
+        let gone = self.codex.leftovers_gone().await;
+        self.settle("agent-hub stopped during this turn", gone).await?;
         self.next_turn().await?;
         loop {
             let has_agent = self.agent.is_some();
@@ -134,10 +140,7 @@ impl Actor {
                 },
                 _ = sleep_until(self.flush_at), if !self.pieces.is_empty() => self.flush().await?,
                 e = next_event(&mut self.agent), if has_agent => {
-                    self.on_event(e.unwrap_or(AgentEvent::Exited { error: Some("the agent's task failed".into()) })).await?;
-                }
-                _ = sleep_until(self.record_at.unwrap_or(self.idle_at)), if self.record_at.is_some() => {
-                    self.record_processes();
+                    self.on_event(e.unwrap_or(AgentEvent::Exited { error: Some("the agent's task failed".into()), gone: false })).await?;
                 }
                 _ = sleep_until(self.idle_at), if idle => self.close_agent().await,
             }
@@ -145,13 +148,11 @@ impl Actor {
     }
 
     /// Finds out what became of turns whose agent died, by asking a new agent for its history.
-    /// See `docs/recovery.md`.
-    async fn settle(&mut self, why: &str, grace: Duration) -> Result<()> {
-        // First make sure nothing is still working on them.
-        let gone = self.stop_leftovers(grace).await?;
+    /// `gone` says whether everything the old one started has certainly ended. See `docs/recovery.md`.
+    async fn settle(&mut self, why: &str, gone: bool) -> Result<()> {
         let id = self.thread.id.clone();
         for turn in self.store.read(move |db, _| store::abandoned_turns(db, &id)).await? {
-            let found = codex::find_prompt(self.thread.clone(), self.config.codex.clone(), &turn.id).await;
+            let found = codex::find_prompt(&self.codex, &self.thread, &turn.id).await;
             tracing::info!(
                 "turn {}: {why}; found {}",
                 turn.id,
@@ -261,38 +262,6 @@ impl Actor {
             self.thread.native_id = None;
         }
         Ok(())
-    }
-
-    /// Ends what this thread's agents left running. Returns whether we know that nothing is left.
-    async fn stop_leftovers(&self, grace: Duration) -> Result<bool> {
-        let id = self.thread.id.clone();
-        let ids = self.store.read(move |db, _| store::processes(db, &id)).await?;
-        if ids.is_empty() {
-            // Nothing was recorded, so there may be something we do not know of.
-            return Ok(false);
-        }
-        let gone = process::stop_leftovers(ids.clone(), grace).await;
-        if gone {
-            let id = self.thread.id.clone();
-            self.store.write(move |tx| store::forget_processes(&tx.db, &id, &ids)).await?;
-        } else {
-            tracing::warn!("thread {}: some of the agent's processes could not be stopped", self.thread.id);
-        }
-        Ok(gone)
-    }
-
-    /// Notes what the agent has running, in the background, so it can be stopped if the agent dies.
-    fn record_processes(&mut self) {
-        let busy = |i: &Item| i.kind == ItemKind::Command && i.status == ItemStatus::InProgress;
-        self.record_at = self.items.values().any(busy).then(|| Instant::now() + RECORD_EVERY);
-        let Some(pid) = self.agent.as_ref().and_then(|a| a.pid) else { return };
-        let (store, id) = (self.store.clone(), self.thread.id.clone());
-        tokio::spawn(async move {
-            let ids = process::tree(pid as i32).await;
-            if let Err(e) = store.write(move |tx| store::add_processes(&tx.db, &id, &ids)).await {
-                tracing::warn!("could not record an agent's processes: {e:#}");
-            }
-        });
     }
 
     async fn on_request(&mut self, request: Request) -> Result<()> {
@@ -406,17 +375,8 @@ impl Actor {
             self.tell(AgentCommand::StartTurn { message_id: turn.id.clone(), text: turn.prompt.clone() });
             self.turn = Some(turn);
         } else if self.agent.is_none() {
-            match codex::spawn(self.thread.clone(), self.config.codex.clone()) {
-                Ok(agent) => {
-                    // Known before any prompt is sent, so recovery can tell when it is gone.
-                    if let Some(pid) = agent.pid {
-                        let (id, ids) = (self.thread.id.clone(), process::tree(pid as i32).await);
-                        self.store.write(move |tx| store::add_processes(&tx.db, &id, &ids)).await?;
-                    }
-                    self.agent = Some(agent);
-                }
-                Err(e) => self.fail_queued(format!("{e:#}")).await?,
-            }
+            self.starts += 1;
+            self.agent = Some(codex::spawn(self.codex.clone(), self.thread.clone()));
         }
         Ok(())
     }
@@ -456,6 +416,7 @@ impl Actor {
                     .await?;
                 self.thread.native_id = Some(native_id);
                 self.ready = true;
+                self.starts = 0;
                 self.idle_at = Instant::now() + self.config.idle;
                 self.next_turn().await
             }
@@ -466,13 +427,7 @@ impl Actor {
                 let turn = turn.clone();
                 self.store.write(move |tx| tx.save_turn(&turn)).await
             }
-            AgentEvent::ItemStarted(item) => {
-                if item.kind == ItemKind::Command {
-                    self.record_at = Some(Instant::now() + RECORD_AFTER);
-                }
-                self.save_item(item).await
-            }
-            AgentEvent::ItemCompleted(item) => self.save_item(item).await,
+            AgentEvent::ItemStarted(item) | AgentEvent::ItemCompleted(item) => self.save_item(item).await,
             AgentEvent::ApprovalRequested { key, kind, detail, reason } => {
                 let Some(turn) = &self.turn else { return Ok(()) };
                 let approval = Approval {
@@ -499,21 +454,22 @@ impl Actor {
                 self.idle_at = Instant::now() + self.config.idle;
                 self.next_turn().await
             }
-            AgentEvent::Exited { error } => {
+            AgentEvent::Exited { error, gone } => {
                 self.agent = None;
                 let was_ready = std::mem::take(&mut self.ready);
                 let error = error.unwrap_or_else(|| "the agent exited".into());
-                self.record_at = None;
                 if !was_ready {
-                    self.stop_leftovers(Duration::ZERO).await?;
+                    if self.starts < MAX_STARTS {
+                        return self.next_turn().await;
+                    }
+                    self.starts = 0;
                     return self.fail_queued(error).await;
                 }
                 if self.stop_requested || self.turn.is_none() {
-                    self.stop_leftovers(Duration::ZERO).await?;
                     self.end_turn(TurnStatus::Interrupted, Some(error)).await?;
                 } else {
                     self.release_turn().await?;
-                    self.settle(&error, Duration::ZERO).await?;
+                    self.settle(&error, gone).await?;
                     // A stop may have come in meanwhile.
                     self.clear_turn();
                 }
@@ -633,7 +589,7 @@ impl Actor {
         Ok(())
     }
 
-    /// Ends the agent and waits for it, so its commands are gone too.
+    /// Closes the thread at the agent and waits for that, so its commands are gone too.
     async fn close_agent(&mut self) {
         self.ready = false;
         if let Some(mut agent) = self.agent.take() {
@@ -643,10 +599,6 @@ impl Actor {
                 if matches!(event, AgentEvent::Exited { .. }) {
                     break;
                 }
-            }
-            self.record_at = None;
-            if let Err(e) = self.stop_leftovers(Duration::ZERO).await {
-                tracing::warn!("thread {}: {e:#}", self.thread.id);
             }
         }
     }

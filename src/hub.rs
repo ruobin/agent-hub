@@ -1,7 +1,7 @@
 //! The daemon's state: the store and one actor per thread in use.
 
 use crate::actor::{self, Reply, Request};
-use crate::codex::SessionConfig;
+use crate::codex::{Codex, SessionConfig};
 use crate::model::*;
 use crate::store::{self, Store};
 use anyhow::{Context, Result, anyhow, bail};
@@ -51,6 +51,7 @@ impl Config {
 pub struct Hub {
     pub store: Store,
     config: Arc<Config>,
+    codex: Arc<Codex>,
     actors: Mutex<HashMap<String, mpsc::Sender<Request>>>,
     /// Held for as long as the daemon runs, so a second one cannot start.
     _lock: std::fs::File,
@@ -77,14 +78,11 @@ impl Hub {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let store = Store::open(&config.home.join("hub.sqlite"))?;
-        let hub = Arc::new(Self { store, config: Arc::new(config), actors: Mutex::default(), _lock: lock });
+        let codex = Codex::new(config.codex.clone(), store.clone(), config.home.clone()).await?;
+        let hub =
+            Arc::new(Self { store, config: Arc::new(config), codex, actors: Mutex::default(), _lock: lock });
         // Actors settle what an earlier run left open, and send prompts that never went out.
-        let unsettled = hub.store.read(|db, _| {
-            let mut ids = store::threads_with_open_turns(db)?;
-            ids.extend(store::threads_with_processes(db)?);
-            Ok(ids)
-        });
-        for id in unsettled.await? {
+        for id in hub.store.read(|db, _| store::threads_with_open_turns(db)).await? {
             hub.actor(&id).await?;
         }
         Ok(hub)
@@ -106,7 +104,8 @@ impl Hub {
             return Ok(actor);
         }
         let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(actor::run(self.store.clone(), self.config.clone(), thread, rx));
+        let (store, config) = (self.store.clone(), self.config.clone());
+        tokio::spawn(actor::run(store, config, self.codex.clone(), thread, rx));
         actors.insert(thread_id.to_owned(), tx.clone());
         Ok(tx)
     }
@@ -167,6 +166,7 @@ impl Hub {
             for wait in waiting {
                 let _ = wait.await;
             }
+            self.codex.closed().await;
         };
         if tokio::time::timeout(SHUTDOWN_TIMEOUT, all).await.is_err() {
             tracing::warn!("some agents did not stop in time");

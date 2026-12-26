@@ -34,9 +34,9 @@ try:
     ts = [threading.Thread(target=lambda t=t, w=w: out.update({w: hub("send", t, f"Remember the code word {w}. Reply with only that word.")}))
           for t, w in ((a, "maple"), (b, "cobalt"))]
     [t.start() for t in ts]
-    both = wait(lambda: names().count("codex") == 2 and hub("list")[1].count("running") == 2)
+    both = wait(lambda: names().count("codex") == 1 and hub("list")[1].count("running") == 2)
     [t.join() for t in ts]
-    check("two threads at once", bool(both) and all(out[w] == (0, w) for w in out), out)
+    check("two threads at once in one process", bool(both) and all(out[w] == (0, w) for w in out), out)
     print("daemon with two agents:", mb(daemon.pid), "MB")
 
     r = new("--read-only")

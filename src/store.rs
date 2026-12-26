@@ -8,7 +8,7 @@ use std::path::Path;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Each entry takes the database one version further. Never change one that has shipped.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
@@ -41,6 +41,14 @@ ALTER TABLE turn ADD COLUMN stopping INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE agent_process (
   thread_id TEXT NOT NULL REFERENCES thread(id), pid INTEGER NOT NULL, started TEXT NOT NULL,
   PRIMARY KEY (thread_id, pid, started)) WITHOUT ROWID;
+",
+    // One agent process now serves all threads.
+    "
+CREATE TABLE process (
+  pid INTEGER NOT NULL, started TEXT NOT NULL, PRIMARY KEY (pid, started)) WITHOUT ROWID;
+INSERT OR IGNORE INTO process SELECT pid, started FROM agent_process;
+DROP TABLE agent_process;
+ALTER TABLE process RENAME TO agent_process;
 ",
 ];
 
@@ -265,30 +273,21 @@ pub fn threads_with_open_turns(db: &Connection) -> Result<Vec<String>> {
     Ok(db.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Threads whose agent may have outlived an earlier daemon.
-pub fn threads_with_processes(db: &Connection) -> Result<Vec<String>> {
-    let sql = "SELECT DISTINCT thread_id FROM agent_process";
-    Ok(db.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
-}
-
-pub fn processes(db: &Connection, thread_id: &str) -> Result<Vec<ProcessId>> {
-    let mut q = db.prepare_cached("SELECT pid, started FROM agent_process WHERE thread_id = ?1")?;
-    let rows = q.query_map([thread_id], |r| Ok(ProcessId { pid: r.get(0)?, started: r.get(1)? }))?;
+/// Agent processes, and what they started, that may still be running.
+pub fn processes(db: &Connection) -> Result<Vec<ProcessId>> {
+    let mut q = db.prepare("SELECT pid, started FROM agent_process")?;
+    let rows = q.query_map([], |r| Ok(ProcessId { pid: r.get(0)?, started: r.get(1)? }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn add_processes(db: &Connection, thread_id: &str, ids: &[ProcessId]) -> Result<()> {
-    for p in ids {
-        let sql = "INSERT OR IGNORE INTO agent_process (thread_id, pid, started) VALUES (?1, ?2, ?3)";
-        db.execute(sql, params![thread_id, p.pid, p.started])?;
+/// Forgets the `old` ones that are not in `new`, and records the rest.
+pub fn update_processes(db: &Connection, old: &[ProcessId], new: &[ProcessId]) -> Result<()> {
+    for p in old.iter().filter(|p| !new.contains(p)) {
+        db.execute("DELETE FROM agent_process WHERE pid = ?1 AND started = ?2", params![p.pid, p.started])?;
     }
-    Ok(())
-}
-
-pub fn forget_processes(db: &Connection, thread_id: &str, ids: &[ProcessId]) -> Result<()> {
-    for p in ids {
-        let sql = "DELETE FROM agent_process WHERE thread_id = ?1 AND pid = ?2 AND started = ?3";
-        db.execute(sql, params![thread_id, p.pid, p.started])?;
+    for p in new.iter().filter(|p| !old.contains(p)) {
+        let sql = "INSERT OR IGNORE INTO agent_process (pid, started) VALUES (?1, ?2)";
+        db.execute(sql, params![p.pid, p.started])?;
     }
     Ok(())
 }

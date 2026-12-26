@@ -2,7 +2,7 @@
 
 use crate::agent::{AgentItem, Found};
 use crate::model::{Access, Decision, ItemKind, ItemStatus, Thread, TurnStatus};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 pub fn initialize() -> Value {
@@ -82,6 +82,30 @@ pub fn start_turn(thread: &str, message_id: &str, text: &str, effort: Option<&st
 
 pub fn interrupt(thread: &str, turn: &str) -> Value {
     json!({ "threadId": thread, "turnId": turn })
+}
+
+pub fn unsubscribe(thread: &str) -> Value {
+    json!({ "threadId": thread })
+}
+
+/// The result in an answer to `method`.
+pub fn answer(method: &str, mut msg: Value) -> Result<Value> {
+    if let Some(e) = msg.get("error") {
+        bail!("Codex refused {method}: {}", e["message"].as_str().unwrap_or("no reason given"));
+    }
+    Ok(msg["result"].take())
+}
+
+/// Says no to a request from Codex that nobody can answer.
+pub fn refuse(method: &str, id: &Value) -> Value {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({ "id": id, "result": approval_answer(Decision::Decline) })
+        }
+        _ => {
+            json!({ "id": id, "error": { "code": -32601, "message": format!("{method} is not supported") } })
+        }
+    }
 }
 
 pub fn clean_terminals(thread: &str) -> Value {

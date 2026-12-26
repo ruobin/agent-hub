@@ -30,6 +30,7 @@ fn start(dir: &std::path::Path, crash_at: &str) -> Child {
         .env("AGENT_HUB_CODEX", env!("CARGO_BIN_EXE_fake-codex"))
         .env("AGENT_HUB_CRASH_AT", crash_at)
         .env("FAKE_CODEX", dir)
+        .env("AGENT_HUB_IDLE_SECONDS", std::fs::read_to_string(dir.join("idle")).unwrap_or("300".into()))
         .stdout(Stdio::null())
         .stderr(log)
         .spawn()
@@ -50,20 +51,29 @@ async fn eventually<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
 impl Crash {
     /// A daemon with one thread, set to die at `crash_at` if that is not empty.
     async fn new(mode: &str, crash_at: &str) -> Self {
+        Self::with_idle(mode, crash_at, "300").await
+    }
+
+    async fn with_idle(mode: &str, crash_at: &str, idle: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("idle"), idle).unwrap();
         let daemon = start(dir.path(), crash_at);
-        let mut c = Self { dir, daemon, thread: new_id() };
+        let mut c = Self { dir, daemon, thread: String::new() };
         c.mode(mode);
+        c.thread = c.new_thread().await;
+        c
+    }
+
+    async fn new_thread(&mut self) -> String {
         let thread = Thread {
-            id: c.thread.clone(),
-            cwd: c.dir.path().to_str().unwrap().into(),
+            id: new_id(),
+            cwd: self.dir.path().to_str().unwrap().into(),
             model: None,
             effort: None,
             access: Access::Workspace,
             native_id: None,
         };
-        let _: Thread = c.client().await.call("thread.new", json!(thread)).await.unwrap();
-        c
+        self.client().await.call::<Thread>("thread.new", json!(thread)).await.unwrap().id
     }
 
     fn mode(&self, mode: &str) {
@@ -304,4 +314,78 @@ async fn a_stopped_prompt_is_not_sent_again() {
     c.crash();
     c.over(TurnStatus::Interrupted).await;
     assert_eq!(c.counts(), (1, 0));
+}
+
+#[tokio::test]
+async fn threads_share_one_process_and_all_recover_from_its_death() {
+    let mut c = Crash::new("run a command", "").await;
+    c.send(&new_id()).await.unwrap();
+    let (codex, sleep) = command_pids(&mut c).await;
+    let first = std::mem::take(&mut c.thread);
+    // One thread is mid-answer, and one has a prompt Codex never saved.
+    let mut others = vec![];
+    for (mode, status) in
+        [("stop halfway", TurnStatus::Interrupted), ("lose the prompt", TurnStatus::Completed)]
+    {
+        c.mode(mode);
+        c.thread = c.new_thread().await;
+        let sent = c.log("prompts").len();
+        c.send(&new_id()).await.unwrap();
+        eventually("the prompt", async || (c.log("prompts").len() > sent).then_some(())).await;
+        others.push((c.thread.clone(), status));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.log("starts").len(), 1);
+    c.mode("finish");
+    kill(Pid::from_raw(codex), Signal::SIGKILL).unwrap();
+    others.push((first, TurnStatus::Interrupted));
+    for (thread, status) in others {
+        c.thread = thread;
+        c.over(status).await;
+    }
+    assert!(!running(sleep), "the command survived");
+    // Three prompts, and one of them sent again.
+    assert_eq!(c.counts().0, 4);
+}
+
+#[tokio::test]
+async fn an_idle_thread_lets_go_without_disturbing_others() {
+    let mut c = Crash::with_idle("finish", "", "1").await;
+    c.send(&new_id()).await.unwrap();
+    let idle = c.over(TurnStatus::Completed).await.thread;
+    c.mode("stop halfway");
+    c.thread = c.new_thread().await;
+    c.send(&new_id()).await.unwrap();
+    c.until("text", |s| !s.items.is_empty()).await;
+    c.logged("unsubscribed").await;
+    assert_eq!(c.log("unsubscribed"), [idle.native_id.unwrap()]);
+    let busy = std::mem::replace(&mut c.thread, idle.id);
+    // It comes back in the same process, and the busy one never noticed.
+    c.mode("finish");
+    c.send(&new_id()).await.unwrap();
+    c.until("the next turn", |s| s.turns.len() == 2 && s.turns[1].status == TurnStatus::Completed).await;
+    c.thread = busy;
+    assert_eq!(c.snapshot().await.turns[0].status, TurnStatus::Running);
+    assert_eq!(c.log("starts").len(), 1);
+}
+
+#[tokio::test]
+async fn a_subagents_approval_reaches_the_thread_that_started_it() {
+    let mut c = Crash::new("subagent asks", "").await;
+    // Another thread must not be asked.
+    let asking = std::mem::take(&mut c.thread);
+    c.mode("finish");
+    c.thread = c.new_thread().await;
+    c.send(&new_id()).await.unwrap();
+    c.over(TurnStatus::Completed).await;
+    let other = std::mem::replace(&mut c.thread, asking);
+    c.mode("subagent asks");
+    c.send(&new_id()).await.unwrap();
+    let id = c.until("the approval", |s| !s.approvals.is_empty()).await.approvals[0].id.clone();
+    let answer = json!({ "approval_id": id, "decision": "accept" });
+    c.client().await.call::<serde_json::Value>("approval.answer", answer).await.unwrap();
+    c.logged("answers").await;
+    assert_eq!(c.log("answers"), ["\"accept\""]);
+    c.thread = other;
+    assert!(c.snapshot().await.approvals.is_empty());
 }

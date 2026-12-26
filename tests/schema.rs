@@ -36,6 +36,7 @@ fn requests_match_the_schema() {
     check("InitializeParams", &initialize());
     check("TurnStartParams", &start_turn("t", "m", "hi", Some("low")));
     check("ThreadReadParams", &read_thread("t"));
+    check("ThreadUnsubscribeParams", &unsubscribe("t"));
     check("TurnInterruptParams", &interrupt("t", "u"));
     check("ThreadBackgroundTerminalsCleanParams", &clean_terminals("t"));
     for access in [Access::ReadOnly, Access::Workspace, Access::Full] {

@@ -53,6 +53,8 @@ pub enum AgentEvent {
     /// Always the last event. `error` is empty after a requested shutdown.
     Exited {
         error: Option<String>,
+        /// Whether everything the agent had started is certainly gone.
+        gone: bool,
     },
 }
 
@@ -83,7 +85,6 @@ pub enum Found {
 }
 
 pub struct AgentHandle {
-    pub pid: Option<u32>,
     pub commands: mpsc::Sender<AgentCommand>,
     pub events: mpsc::Receiver<AgentEvent>,
 }

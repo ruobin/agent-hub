@@ -44,6 +44,19 @@ impl Test {
         Self { dir, hub, events, thread }
     }
 
+    /// With the pretend Codex, which can serve several threads.
+    async fn with_fake(mode: &str, stop_timeout: Duration) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mode"), mode).unwrap();
+        let program = env!("CARGO_BIN_EXE_fake-codex").into();
+        let mut config = config(dir.path(), "simple", Setup { program, stop_timeout, ..Setup::default() });
+        config.codex.env.push(("FAKE_CODEX".into(), dir.path().to_str().unwrap().into()));
+        let hub = Hub::open(config).await.unwrap();
+        let events = hub.store.subscribe();
+        let thread = new_thread(&hub, dir.path()).await;
+        Self { dir, hub, events, thread }
+    }
+
     async fn send(&self, prompt: &str) -> Turn {
         self.hub.send(&self.thread, new_id(), prompt.into()).await.unwrap()
     }
@@ -262,7 +275,7 @@ async fn shutdown_interrupts_and_a_restart_keeps_history() {
 
 #[tokio::test]
 async fn two_threads_run_at_once_over_the_api() {
-    let t = Test::new("turn_interrupt", Setup::default()).await;
+    let t = Test::with_fake("stop halfway", Duration::from_secs(10)).await;
     let other = new_thread(&t.hub, t.dir.path()).await;
     let (listener, address) = api::listen(t.dir.path()).await.unwrap();
     let url = format!("ws://127.0.0.1:{}/", address.port);
@@ -276,7 +289,6 @@ async fn two_threads_run_at_once_over_the_api() {
     page.headers_mut().insert("origin", "https://example.com".parse().unwrap());
     assert!(tokio_tungstenite::connect_async(page).await.is_err());
 
-    // The recording holds one run, so give the second thread its own count.
     let mut running = Vec::new();
     for thread in [t.thread.clone(), other] {
         let mut client = Client::connect(t.dir.path()).await.unwrap();
@@ -290,7 +302,6 @@ async fn two_threads_run_at_once_over_the_api() {
                 break;
             }
         }
-        let _ = std::fs::remove_file(t.dir.path().join("runs"));
         running.push((client, thread));
     }
     let list: Vec<ThreadSummary> = running[0].0.call("thread.list", json!({})).await.unwrap();
@@ -299,4 +310,24 @@ async fn two_threads_run_at_once_over_the_api() {
         let _: serde_json::Value = client.call("thread.stop", json!({ "thread_id": thread })).await.unwrap();
     }
     t.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_that_codex_ignores_leaves_other_threads_recoverable() {
+    let mut t = Test::with_fake("stop halfway", Duration::from_millis(300)).await;
+    let first = t.send("long task").await;
+    t.status(&first.id, TurnStatus::Running).await;
+    let other = std::mem::replace(&mut t.thread, new_thread(&t.hub, t.dir.path()).await);
+    let second = t.send("long task").await;
+    t.status(&second.id, TurnStatus::Running).await;
+    std::fs::write(t.dir.path().join("mode"), "ignore stop").unwrap();
+    t.hub.stop(&t.thread).await.unwrap();
+    assert_eq!(t.snapshot().await.turns[0].status, TurnStatus::Interrupted);
+    // The only way to stop it was to end Codex, so the other turn was cut off too, and says why.
+    let cut = t.status(&first.id, TurnStatus::Interrupted).await;
+    assert!(cut.error.as_ref().unwrap().contains("did not stop a turn in time"), "{cut:?}");
+    std::fs::write(t.dir.path().join("mode"), "finish").unwrap();
+    t.thread = other;
+    let next = t.send("go on").await;
+    t.status(&next.id, TurnStatus::Completed).await;
 }

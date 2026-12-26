@@ -71,6 +71,12 @@ impl Fake {
         }
         say(json!({ "id": id, "result": { "turn": { "id": turn } } }));
         self.log("commands", prompt);
+        if mode == "subagent asks" {
+            let child = json!({ "id": "child", "parentThreadId": thread });
+            notify("thread/started", json!({ "thread": child }));
+            let p = json!({ "threadId": "child", "turnId": "t", "itemId": "c", "command": "rm thing" });
+            return say(json!({ "id": 7, "method": "item/commandExecution/requestApproval", "params": p }));
+        }
         if mode == "ask" {
             let p = at(json!({ "command": "rm thing", "itemId": "c" }));
             return say(json!({ "id": 7, "method": "item/commandExecution/requestApproval", "params": p }));
@@ -99,13 +105,14 @@ impl Fake {
 
 fn main() {
     let fake = Fake { dir: std::env::var("FAKE_CODEX").unwrap().into() };
+    fake.log("starts", &std::process::id().to_string());
     for line in std::io::stdin().lock().lines() {
         let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let (id, p) = (&msg["id"], &msg["params"]);
         let thread = p["threadId"].as_str().unwrap_or_default();
         let missing = json!({ "id": id, "error": { "message": format!("thread not loaded: {thread}") } });
         match msg["method"].as_str().unwrap_or_default() {
-            "initialized" | "" => {}
+            "initialized" => {}
             "thread/start" => {
                 let thread = format!("thread-{}", uuid::Uuid::new_v4());
                 say(json!({ "id": id, "result": { "thread": { "id": thread } } }));
@@ -120,6 +127,19 @@ fn main() {
                 None => say(missing),
             },
             "turn/start" => fake.turn(id, p),
+            "turn/interrupt" => {
+                say(json!({ "id": id, "result": {} }));
+                if fake.mode() != "ignore stop" {
+                    let turn = json!({ "id": p["turnId"], "status": "interrupted" });
+                    notify("turn/completed", json!({ "threadId": thread, "turn": turn }));
+                }
+            }
+            "thread/unsubscribe" => {
+                fake.log("unsubscribed", thread);
+                say(json!({ "id": id, "result": { "status": "unsubscribed" } }));
+            }
+            // An answer to our own question.
+            "" => fake.log("answers", &msg["result"]["decision"].to_string()),
             _ => say(json!({ "id": id, "result": {} })),
         }
     }

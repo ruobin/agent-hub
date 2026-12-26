@@ -55,6 +55,18 @@ fn with_descendants(table: &HashMap<i32, (i32, String)>, roots: Vec<i32>) -> Vec
     found.iter().filter_map(id).collect()
 }
 
+/// Those of `known` that still run, and everything below `root` now. `None` if `ps` fails.
+pub async fn refresh(root: i32, known: &[ProcessId]) -> Option<Vec<ProcessId>> {
+    let table = table().await?;
+    let mut ids = with_descendants(&table, vec![root]);
+    for p in known {
+        if table.get(&p.pid).is_some_and(|(_, started)| *started == p.started) && !ids.contains(p) {
+            ids.push(p.clone());
+        }
+    }
+    Some(ids)
+}
+
 /// A running process and everything it started. Empty if it is gone or `ps` fails.
 pub async fn tree(root: i32) -> Vec<ProcessId> {
     table().await.map(|t| with_descendants(&t, vec![root])).unwrap_or_default()
@@ -67,6 +79,9 @@ fn alive(table: &HashMap<i32, (i32, String)>, ids: &[ProcessId]) -> Vec<i32> {
 /// Waits `grace` for the processes to end, then ends them and what they started.
 /// Returns whether all of them are certainly gone.
 pub async fn stop_leftovers(ids: Vec<ProcessId>, grace: Duration) -> bool {
+    if ids.is_empty() {
+        return true;
+    }
     let mut ids = ids;
     for (signal, wait) in
         [(None, grace), (Some(Signal::SIGTERM), TERM_WAIT), (Some(Signal::SIGKILL), KILL_WAIT)]
