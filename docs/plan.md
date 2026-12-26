@@ -107,6 +107,38 @@ separately, since Rust cannot shrink them.
 
 **If the memory or recovery targets fail, stop,** and put the effort into T3 Code upstream.
 
+### Results (2026-12-27)
+
+`experiments/bench.py hub` and `bench.py t3`, against the same pretend Codex (`bench_codex.py`), with no
+client attached. T3 ran its production bundle with only Codex enabled. Ranges cover repeated runs: two
+each, plus an earlier agent-hub run that did not count writes the same way.
+
+| Measure | agent-hub | T3 Code | Target |
+|---|---|---|---|
+| Server memory, 10 threads open | 5 MB | 352–369 MB | Met |
+| Written per byte of streamed text | 221–224 | 396–450 | **Missed** |
+| Written per byte of command output | 1.3–1.4 | 4.7 | Met |
+| Prompts lost or repeated | 0 | 0 | Met |
+| Stop | under 0.03 s | 0.04–0.18 s | Met |
+| CPU while 2 threads stream text | 0.5–0.6% | 5–8% | none set |
+| Codex processes for 10 threads | 10 | 1 | none set |
+| After `kill -9`, 2 turns running | `interrupted` | Continued by itself | none set |
+
+**The memory target missed the biggest cost.** T3 shares one Codex process between all threads. With real
+Codex (`e6_shared_memory.py`), one process holding ten threads used 360 MB; separate processes used
+108–128 MB each. So with ten threads open the estimated totals are:
+
+| | Server | Codex | Total |
+|---|---|---|---|
+| agent-hub now | 5 MB | about 1,170 MB | about 1,175 MB |
+| T3 Code | 352 MB | 360 MB | about 710 MB |
+| agent-hub with one shared Codex | 5 MB | 360 MB | about 365 MB |
+
+agent-hub closes idle processes after 5 minutes, so the first row is the worst case.
+
+**Text writes** miss the target because we save every 100 ms, and each save rewrites whole 4 KB pages. It
+came to 3.5 MB over 20 seconds with two threads streaming.
+
 ## Later
 
 3. **Claude.** The riskiest adapter. T3 uses Anthropic's TypeScript SDK; we would drive the
