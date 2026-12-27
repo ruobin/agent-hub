@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
@@ -25,6 +25,8 @@ struct Cli {
 enum Command {
     /// Run the daemon in this terminal
     Daemon,
+    /// Stop the daemon and its agents, wherever it runs. Their turns can be sent again
+    Quit,
     /// Create a thread and print its ID
     New(New),
     /// Send a prompt and follow the answer
@@ -147,6 +149,11 @@ async fn run(command: Command) -> Result<ExitCode> {
     let mut hub = Client::connect(&config.home).await?;
     match command {
         Command::Daemon | Command::Mcp { .. } => unreachable!("handled above"),
+        Command::Quit => {
+            let _: Value = hub.call("hub.stop", json!({})).await?;
+            // It closes the connection once the agents have ended.
+            while hub.event().await.is_ok() {}
+        }
         Command::New(new) => {
             let cwd = std::fs::canonicalize(&new.cwd)
                 .with_context(|| format!("cannot find {}", new.cwd.display()))?;
@@ -269,7 +276,11 @@ async fn find(hub: &mut Client, kind: &str, prefix: &str) -> Result<String> {
 async fn daemon(config: Config) -> Result<()> {
     let filter =
         tracing_subscriber::EnvFilter::try_from_env("AGENT_HUB_LOG").unwrap_or_else(|_| "info".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr)
+        .init();
     let home = config.home.clone();
     let mut term = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
@@ -281,6 +292,7 @@ async fn daemon(config: Config) -> Result<()> {
         r = tokio::signal::ctrl_c() => r.map_err(Into::into),
         _ = term.recv() => Ok(()),
         _ = hangup.recv() => Ok(()),
+        _ = hub.asked_to_end() => Ok(()),
     };
     tracing::info!("stopping agents");
     let _ = std::fs::remove_file(home.join(api::ADDRESS_FILE));

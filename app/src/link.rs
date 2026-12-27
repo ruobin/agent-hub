@@ -26,10 +26,15 @@ pub enum Key {
     Stop(String),
     /// This approval.
     Answer(String),
+    /// The daemon itself.
+    StartDaemon,
+    StopDaemon,
 }
 
 #[derive(Debug)]
 pub enum Ask {
+    /// Start the daemon. The answer is about `Key::StartDaemon`.
+    Start,
     /// Change something. Nothing here is ever sent twice by itself.
     Do {
         key: Key,
@@ -107,6 +112,13 @@ async fn run(home: PathBuf, news: mpsc::Sender<News>, mut asks: mpsc::UnboundedR
     let mut open: Option<(tokio::task::JoinHandle<()>, mpsc::UnboundedSender<Ask>)> = None;
     while let Some(ask) = asks.recv().await {
         match ask {
+            Ask::Start => {
+                let (home, news) = (home.clone(), news.clone());
+                tokio::spawn(async move {
+                    let result = crate::start::daemon(&home).await.map_err(|e| format!("{e:#}"));
+                    let _ = news.send(News::Done { key: Key::StartDaemon, result }).await;
+                });
+            }
             // On a connection of its own, because making a worktree can take a while.
             Ask::Do { key, method, params } => {
                 let (home, news) = (home.clone(), news.clone());
@@ -175,7 +187,7 @@ async fn thread(
             ask = asks.recv() => {
                 let answer = match ask {
                     None => return Ok(()),
-                    Some(Ask::Open(_) | Ask::Do { .. }) => unreachable!("handled by the caller"),
+                    Some(Ask::Start | Ask::Open(_) | Ask::Do { .. }) => unreachable!("handled by the caller"),
                     Some(Ask::Older { thread_id, before }) => {
                         let p = serde_json::json!({ "thread_id": thread_id, "before": before });
                         match client.call("thread.history", p).await {

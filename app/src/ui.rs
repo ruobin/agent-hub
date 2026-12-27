@@ -1,10 +1,12 @@
 //! The window: the list of threads on the left, and one conversation.
 
 mod approvals;
+mod daemon;
 mod new_thread;
 mod prompt;
 
 use crate::link::{Ask, Key, Link, News};
+use crate::notices;
 use crate::state::{Family, Group, Row, State, group};
 use crate::text::{changes, last_lines, plain, short_path};
 use agent_hub::model::*;
@@ -24,6 +26,7 @@ use gpui_kit::{
 pub use new_thread::Form;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -33,7 +36,7 @@ const FINISHED: usize = 50;
 const MAX_LINES: usize = 300;
 const MAX_PROMPT: usize = 3000;
 
-actions!(agent_hub, [NewThread]);
+actions!(agent_hub, [NewThread, StopDaemon]);
 
 pub struct Desk {
     focus: FocusHandle,
@@ -71,6 +74,12 @@ pub struct Desk {
     /// Stays while hidden, so that nothing written in it is lost.
     form: Option<Entity<Form>>,
     dialog: Option<DialogId>,
+    /// Started once by itself. After that the user decides.
+    start_tried: bool,
+    /// Threads with a notification that may still be on screen.
+    noticed: HashMap<String, notices::Kind>,
+    /// Where to remember that macOS has asked whether this app may show notifications. `None` once it has.
+    introduce: Option<PathBuf>,
     _news: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -206,6 +215,12 @@ impl Desk {
             InputEvent::Change => cx.notify(),
             _ => {}
         });
+        let activated = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.seen(cx);
+            }
+        });
+        Self::open_from_notices(window, cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -232,8 +247,11 @@ impl Desk {
             _settle: None,
             form: None,
             dialog: None,
+            start_tried: false,
+            noticed: HashMap::new(),
+            introduce: None,
             _news: listen,
-            _subscriptions: vec![appearance, entered],
+            _subscriptions: vec![appearance, entered, activated],
         }
     }
 
@@ -247,6 +265,8 @@ impl Desk {
         {
             return;
         }
+        self.notify(&news, window, cx);
+        self.daemon_news(&news, cx);
         self.state.apply(news);
     }
 
@@ -262,6 +282,9 @@ impl Desk {
     fn done(&mut self, key: Key, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
         self.busy.remove(&key);
         match (key, result) {
+            (Key::StartDaemon, Ok(())) => {}
+            // It ends its agents first.
+            (Key::StopDaemon, Ok(())) => drop(self.busy.insert(Key::StopDaemon)),
             (Key::New(_), Err(why)) => {
                 if let Some(form) = &self.form {
                     form.update(cx, |form, cx| form.failed(plain(&why), cx));
@@ -275,7 +298,10 @@ impl Desk {
                     self.send(window, cx);
                 }
             }
-            (Key::Send(thread), Ok(())) => self.sent(&thread, window, cx),
+            (Key::Send(thread), Ok(())) => {
+                self.sent(&thread, window, cx);
+                self.introduce_notices(cx);
+            }
             // The change itself comes with the news.
             (Key::Again(_) | Key::Stop(_) | Key::Answer(_), Ok(())) => {}
         }
@@ -329,6 +355,9 @@ impl Desk {
         let _ = self.asks.send(Ask::Open(id.clone()));
         self.selected = Some(id);
         self.focus_input = true;
+        if window.is_window_active() {
+            self.seen(cx);
+        }
     }
 
     /// Brings the rows and texts in line with the state.
@@ -488,7 +517,7 @@ impl Desk {
         if empty && self.state.loaded {
             list = list.child(quiet("No threads yet", cx).px_2().pt_4());
         }
-        let status = if self.state.offline.is_some() { "Daemon stopped" } else { "Daemon running" };
+        let status = self.daemon_status();
         v_flex()
             .w(px(292.))
             .flex_none()
@@ -499,7 +528,7 @@ impl Desk {
             .child(self.sidebar_top(cx))
             .child(list)
             .child(
-                quiet(if self.state.loaded { status } else { "Connecting" }, cx)
+                quiet(status, cx)
                     .text_size(px(12.))
                     .px(px(18.))
                     .py(px(10.))
@@ -795,31 +824,8 @@ impl Desk {
 
 impl Render for Desk {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = colors(cx);
         let mut main = v_flex().flex_1().min_w_0().h_full();
-        if self.state.offline.is_some() {
-            let what = if self.state.loaded {
-                "These are the threads as they were. Starting it checks how each turn ended."
-            } else {
-                "This window connects by itself once it runs."
-            };
-            main = main.child(
-                h_flex()
-                    .id("offline")
-                    .test_support()
-                    .flex_wrap()
-                    .gap_2()
-                    .px(px(28.))
-                    .py(px(10.))
-                    .bg(c.ask_background)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(div().font_semibold().child("The daemon is not running."))
-                    .child(what)
-                    .child(div().child("Start it in a terminal:"))
-                    .child(mono(cx).child("hub daemon")),
-            );
-        }
+        main = main.children(self.daemon_banner(cx));
         if self.inbox {
             main = main.child(self.inbox(cx));
         } else if let Some(open) = &self.state.open {
@@ -842,6 +848,7 @@ impl Render for Desk {
             .size_full()
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &NewThread, window, cx| this.open_form(window, cx)))
+            .on_action(cx.listener(|this, _: &StopDaemon, window, cx| this.ask_to_stop(window, cx)))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .text_size(px(14.))

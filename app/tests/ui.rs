@@ -2,12 +2,12 @@
 
 use agent_hub::model::*;
 use agent_hub_app::link::{Ask, Key, Link, News};
-use agent_hub_app::ui::Desk;
+use agent_hub_app::ui::{Desk, StopDaemon};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, ElementId, Entity, Focusable as _, SharedString, TestAppContext, VisualTestContext, px,
-    size,
+    AppContext as _, ElementId, Entity, Focusable as _, SharedString, SystemNotificationResponse,
+    TestAppContext, VisualTestContext, px, size,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver, channel, unbounded_channel};
@@ -143,6 +143,7 @@ fn opens_threads_and_shows_output_on_a_click(cx: &mut TestAppContext) {
     let mut app = App::open(cx);
     app.send(News::Offline("no daemon".into()));
     assert!(app.shows("offline"));
+    assert_eq!(app.asked(), ["Start"]);
     let threads = vec![summary("a", "running", 2), summary("b", "completed", 1)];
     app.send(News::Threads(HubSnapshot { seq: 1, threads }));
     assert!(!app.shows("offline"));
@@ -435,4 +436,89 @@ fn a_first_thread_gets_its_task_although_it_is_listed_before_the_answer(cx: &mut
     );
     app.wait();
     assert!(!app.shows("start"), "the form is gone");
+}
+
+#[gpui_kit::test]
+fn starts_the_daemon_once_by_itself_and_then_on_a_click(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.send(News::Offline("none".into()));
+    app.send(News::Offline("none".into()));
+    assert_eq!(app.asked(), ["Start"]);
+    app.click("start-daemon");
+    assert_eq!(app.asked(), [""; 0], "it is starting");
+    app.answer(&Key::StartDaemon, Err("no hub"));
+    app.click("start-daemon");
+    assert_eq!(app.asked(), ["Start"]);
+    app.answer(&Key::StartDaemon, Ok(()));
+    app.list(vec![]);
+    assert!(!app.shows("offline"));
+    // Stopped later, perhaps on purpose.
+    app.send(News::Offline("gone".into()));
+    assert_eq!(app.asked(), [""; 0]);
+    app.click("start-daemon");
+    assert_eq!(app.asked(), ["Start"]);
+}
+
+#[gpui_kit::test]
+fn stops_the_daemon_only_after_asking(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "running", 1)]);
+    app.send(opened("a", vec![], vec![], false));
+    app.asked();
+    app.cx.dispatch_action(StopDaemon);
+    app.draw();
+    assert_eq!(app.asked(), [""; 0]);
+    // Cancel has the focus.
+    app.cx.update(|window, cx| window.press("enter", cx));
+    app.draw();
+    assert_eq!(app.asked(), [""; 0]);
+    app.wait();
+    app.cx.dispatch_action(StopDaemon);
+    app.draw();
+    app.click("ok");
+    let (key, method, _) = app.did();
+    assert_eq!((key, method), (Key::StopDaemon, "hub.stop"));
+}
+
+#[gpui_kit::test]
+fn tells_what_happens_while_the_user_is_elsewhere(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let told = |app: &mut App| -> Vec<String> {
+        app.cx.shown_system_notifications().iter().map(|n| format!("{}: {}", n.title, n.body)).collect()
+    };
+    app.cx.update(|_, cx| cx.set_app_identity("test", "test"));
+    let ask = |id: &str| asking("a", Provider::Codex, vec![approval(id, "secret command")]);
+    app.cx.deactivate_window();
+    app.list(vec![ask("1"), summary("b", "running", 1), summary("old", "completed", 1)]);
+    assert!(told(&mut app).is_empty(), "nothing of this is new");
+    app.send(News::Thread(ask("1")));
+    app.send(News::Thread(summary("old", "completed", 2)));
+    assert!(told(&mut app).is_empty());
+
+    app.send(News::Thread(ask("2")));
+    app.send(News::Thread(summary("b", "completed", 2)));
+    assert_eq!(told(&mut app), ["Codex needs your approval: a", "Codex is done: b"]);
+    // What the user stopped, and what works for another thread.
+    app.send(News::Thread(summary("c", "running", 1)));
+    app.send(News::Thread(summary("c", "interrupted", 2)));
+    let child = |status: &str| ThreadSummary { parent: Some("b".into()), ..summary("d", status, 1) };
+    app.send(News::Thread(child("running")));
+    app.send(News::Thread(child("completed")));
+    assert_eq!(told(&mut app).len(), 2);
+    // Answered in the terminal.
+    app.send(News::Thread(summary("a", "running", 3)));
+    assert_eq!(app.cx.dismissed_system_notifications(), ["a"]);
+    // After a lost connection.
+    app.list(vec![summary("a", "needs_review", 4), summary("b", "completed", 2)]);
+    assert_eq!(told(&mut app).len(), 3);
+
+    let click = SystemNotificationResponse { tag: "b".into(), action_id: None };
+    app.cx.simulate_system_notification_response(click);
+    app.draw();
+    assert_eq!(app.desk.read_with(app.cx, |d, _| d.selected().map(str::to_owned)).as_deref(), Some("b"));
+    app.cx.update(|window, _| window.activate_window());
+    app.draw();
+    app.send(News::Thread(summary("b", "running", 5)));
+    app.send(News::Thread(summary("b", "failed", 6)));
+    assert_eq!(told(&mut app).len(), 3, "the user is looking");
 }

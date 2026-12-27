@@ -215,6 +215,7 @@ dependencies = [
  "agent-hub",
  "anyhow",
  "gpui-kit",
+ "nix",
  "serde_json",
  "tempfile",
  "tokio",

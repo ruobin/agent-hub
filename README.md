@@ -32,12 +32,16 @@ hub list                                # --archived for the hidden ones
 hub archive 3f2a                        # hide a finished thread; --undo shows it again
 ```
 
-The window is a separate program. It shows threads, answers approvals, sends and stops prompts, and starts new
-threads. It needs the daemon running.
+`hub quit` stops the daemon and its agents.
+
+**The window** is a separate program. It shows threads, answers approvals, sends and stops prompts, and starts new
+threads. It starts the daemon if none is running, and notifies you when a thread needs you or ends.
 
 ```bash
-cd app && cargo run --release           # the first build takes several minutes
+app/install.command                     # puts "Agent Hub" in Applications; the first build takes several minutes
 ```
+
+To try it without installing: `cargo build --release && cd app && cargo run --release`.
 
 By default Codex can write only in the thread's folder, and asks before going further. **Claude and
 Antigravity have no such sandbox:** they can edit in the folder, and ask about the rest unless your own

@@ -223,6 +223,10 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
             let p: Output = params(p)?;
             json!(hub.output(p.item_id, p.bytes).await?)
         }
+        "hub.stop" => {
+            hub.ask_to_end();
+            json!(null)
+        }
         "thread.stop" => json!(hub.stop(&params::<ThreadId>(p)?.thread_id).await?),
         "turn.send" => {
             let p: Send = params(p)?;

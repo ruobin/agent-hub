@@ -96,6 +96,8 @@ pub struct Hub {
     providers: Arc<Providers>,
     outputs: Outputs,
     actors: Mutex<HashMap<String, mpsc::Sender<Request>>>,
+    /// A client asked the daemon to end.
+    ending: tokio::sync::Notify,
     /// Held for as long as the daemon runs, so a second one cannot start.
     _lock: std::fs::File,
 }
@@ -134,6 +136,7 @@ impl Hub {
             providers,
             outputs: Default::default(),
             actors: Mutex::default(),
+            ending: Default::default(),
             _lock: lock,
         });
         hub.warn_about_lost_worktrees().await?;
@@ -286,6 +289,15 @@ impl Hub {
                 Ok(OutputEnd { seq, text, whole })
             })
             .await
+    }
+
+    /// Asks the daemon to end, as Ctrl-C does. For one that no terminal shows.
+    pub fn ask_to_end(&self) {
+        self.ending.notify_one();
+    }
+
+    pub async fn asked_to_end(&self) {
+        self.ending.notified().await;
     }
 
     /// Ends every agent, marking turns in progress as interrupted.

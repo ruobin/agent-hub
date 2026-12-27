@@ -1013,3 +1013,17 @@ async fn antigravity_gets_the_threads_settings() {
     assert_eq!(turn.status, TurnStatus::Failed);
     assert!(turn.error.unwrap().contains("Unknown model ID: nonsense. Run agy models"));
 }
+
+#[tokio::test]
+async fn a_client_can_end_the_daemon() {
+    let mut c = Crash::new(Provider::Codex, "", "").await;
+    let mut client = c.client().await;
+    let quit = Command::new(env!("CARGO_BIN_EXE_hub"))
+        .arg("quit")
+        .env("AGENT_HUB_HOME", c.dir.path().join("home"))
+        .status();
+    assert!(quit.unwrap().success());
+    assert!(client.event().await.is_err(), "it closed the connection");
+    assert!(c.daemon.wait().unwrap().success());
+    assert!(!c.dir.path().join("home/daemon.json").exists());
+}

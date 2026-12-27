@@ -1,7 +1,6 @@
 # Desktop app
 
-**Status:** `app/` has a window for reading, approvals, prompts and new threads. The daemon is still started with
-`hub daemon`. The [mockup](https://claude.ai/artifact/HtwWthAWjnsTf54ZzWs9sD) is private to
+**Status:** the first version is built. `app/install.command` makes the Mac app. The [mockup](https://claude.ai/artifact/HtwWthAWjnsTf54ZzWs9sD) is private to
 the owner. Its threads are invented.
 
 A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-desk`. The command line stays.
@@ -24,6 +23,11 @@ A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-de
   settings.
 - **Closing the window does not stop any agent.** The app starts the daemon if none is running, as a process of
   its own, and leaves it running.
+- It does that once, when it opens. If the daemon stops later, a button starts it again. **Agent Hub > Stop Daemon**
+  asks first, and ends the agents' turns.
+- Finder gives an app almost no settings, so the daemon gets those of a new terminal window: the app asks your login
+  shell, for up to 30 s. Otherwise `codex`, `claude`, `agy` and their tools would not be found.
+- What the daemon reports goes to `~/.agent-hub/daemon.log`. Above 5 MB it starts a new one and keeps the last.
 - After a lost connection it reads everything again. It never sends a prompt twice: the turn's ID is made
   before sending, as the command line does.
 - What is written stays in its box until the daemon has it. After a lost answer, sending the same text again
@@ -31,7 +35,10 @@ A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-de
 - If the answer about a new thread is lost, the thread opens with its task in the box, not sent.
 - **An approval shows all of what it allows,** with hidden and reordering characters written out. Its buttons rest
   for 0.7 s after the cards change, so a double click cannot answer the next one.
-- A Mac notification tells when a thread needs an approval or ends while the app is in the background.
+- **A Mac notification** tells when a thread needs an approval or ends while the app is in the background. A click
+  opens the thread. It names the agent and the thread, not the command, because it can show on a locked screen.
+- There is none for turns that you stopped, for the end of delegated threads, or when the app is not open.
+- macOS asks whether the app may notify when you send your first prompt from it.
 - It is a second crate in this repository, `app/`, so the daemon builds without GPUI.
 
 ## What the daemon offers it
@@ -44,6 +51,7 @@ Added for the app, and usable by any client:
 | `thread.watch` | As before: a thread's latest turns, then every change. `more` says whether there are older turns |
 | `thread.history` | The turns before a given one |
 | `item.output` | The end of what a command printed, in order, also while it runs |
+| `hub.stop` | Ends the daemon and its agents, like Ctrl-C. `hub quit` uses it |
 | `thread.archive` | Hides a finished thread and those it delegated to, or shows them again. A new prompt also brings it back |
 
 - **One connection per watch.** A watch ends when its connection does. The app keeps one for the list and one for
@@ -60,7 +68,10 @@ Added for the app, and usable by any client:
 1. The daemon additions, with tests. Done 2026-12-27.
 2. A window that only reads: list and conversation. Done 2026-12-27.
 3. Approvals, prompts, stop, retry and new threads. Done 2026-12-27.
-4. Notifications, starting the daemon, and an installed app.
+4. Notifications, starting the daemon, and an installed app. Done 2026-12-27.
+
+**Installing:** the app holds both programs, `agent-hub` and `hub`. Its signature is only good for this Mac and changes
+with each build, so macOS may ask again for access to folders after an update.
 
 **Measured for step 2,** with invented threads (`app/examples/demo_daemon.rs`):
 

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Agent Hub</string>
+  <key>CFBundleDisplayName</key><string>Agent Hub</string>
+  <key>CFBundleIdentifier</key><string>local.agent-hub</string>
+  <key>CFBundleExecutable</key><string>agent-hub</string>
+  <key>CFBundleIconFile</key><string>icon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <!-- News must arrive while the window is hidden, to become notifications. -->
+  <key>LSAppNapIsDisabled</key><true/>
+  <!-- macOS counts what the daemon and its agents do as done by this app. -->
+  <key>NSDocumentsFolderUsageDescription</key><string>Agents work on projects in this folder.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>Agents work on projects in this folder.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Agents work on projects in this folder.</string>
+  <key>NSAppleEventsUsageDescription</key><string>An agent wants to control another app.</string>
+</dict>
+</plist>
