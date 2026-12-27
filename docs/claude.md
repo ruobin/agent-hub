@@ -26,7 +26,7 @@ hub new --provider claude [--model haiku] [--read-only | --full-access]
   by itself when such work ends, which would break "one prompt, one turn". Claude runs the command
   normally instead.
 - **`AskUserQuestion` is off,** because we have no form for it yet. Claude asks in plain text.
-- **Subagents' own messages are not shown.** Their approvals are.
+- **Subagents' own messages are not shown.** Their approvals are, and each subagent is one line, with its end.
 - **Processes are noted often,** because Claude announces a command some time before starting it: after
   0.3 seconds, then every second for 10 seconds, then every 10 seconds. This starts afresh with every tool
   call and approval. Codex now gets the same.
@@ -105,6 +105,6 @@ completed turn to import or stop what is still running.
 
 ## Not tested
 
-- Long threads, subagents, images, and running out of the plan's limit
+- Long threads, images, and running out of the plan's limit
 - Whether a hook that approves things can get past the "ask" rules of a read-only thread
 - A folder with its own `.claude` settings

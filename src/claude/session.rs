@@ -303,6 +303,7 @@ impl Session {
             .unwrap_or_else(|| protocol::text_item(id.to_owned(), ItemKind::Other, None));
         let detail = match item.kind {
             ItemKind::FileChange => format!("edit {}", item.title),
+            ItemKind::Agent => format!("start a subagent: {}", item.title),
             _ if item.title.is_empty() => "use a tool".into(),
             _ => item.title,
         };

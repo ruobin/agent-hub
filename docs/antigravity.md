@@ -56,5 +56,5 @@ that no longer exists.
 `experiments/live_antigravity.py` (16 of 16) and `live_step2.py antigravity` (11 of 11). The findings come from
 `a1_handshake.py` to `a6_long_call.py`.
 
-Not tested: long threads, reaching a plan's limit, its own subagents, hooks, and other ACP agents. The code in
+Not tested: long threads, reaching a plan's limit, hooks, and other ACP agents. The code in
 `src/acp` is general except for the program's flags and how it reports commands and MCP tools.

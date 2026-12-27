@@ -267,6 +267,7 @@ impl Session {
         let Some(item) = protocol::tool_item(&msg["params"]["toolCall"]) else { return };
         let detail = match item.kind {
             ItemKind::FileChange => format!("edit {}", item.title),
+            ItemKind::Agent => format!("start a subagent: {}", item.title),
             _ => item.title,
         };
         let reason = msg["params"]["toolCall"]["rawInput"]["toolSummary"].as_str().map(str::to_owned);

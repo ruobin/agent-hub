@@ -154,6 +154,10 @@ pub fn tool_item(block: &Value) -> Option<AgentItem> {
             let old = lines('-', field("old_string").unwrap_or_default());
             item.text = Some(old + &lines('+', new.unwrap_or_default()));
         }
+        "Agent" | "Task" => {
+            item.kind = ItemKind::Agent;
+            item.title = field("description").unwrap_or("Agent").to_owned();
+        }
         _ => {
             let about = ["description", "file_path", "path", "pattern", "query", "url", "skill"];
             item.title = match about.into_iter().find_map(field) {

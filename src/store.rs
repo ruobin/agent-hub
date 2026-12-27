@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Each entry takes the database one version further. Never change one that has shipped.
-const MIGRATIONS: [&str; 8] = [
+const MIGRATIONS: [&str; 9] = [
     "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
@@ -70,6 +70,15 @@ ALTER TABLE thread ADD COLUMN title TEXT;
 UPDATE thread SET title = (
   SELECT substr(prompt, instr(prompt, char(10, 10)) + 2, 200) FROM turn WHERE thread_id = thread.id ORDER BY seq LIMIT 1)
 WHERE parent_turn IS NOT NULL;
+",
+    // Subagents had no kind of their own.
+    "
+UPDATE item SET kind = 'agent', title = CASE WHEN title LIKE 'Agent: %' THEN substr(title, 8) ELSE title END
+WHERE kind = 'other' AND (title = 'Agent' OR title LIKE 'Agent: %')
+  AND turn_id IN (SELECT turn.id FROM turn JOIN thread ON thread.id = thread_id WHERE provider = 'claude');
+UPDATE item SET kind = 'agent' WHERE kind = 'other' AND title = 'Run invoke_subagent'
+  AND turn_id IN (SELECT turn.id FROM turn JOIN thread ON thread.id = thread_id WHERE provider = 'antigravity');
+CREATE INDEX item_agent ON item(turn_id) WHERE kind = 'agent';
 ",
 ];
 
@@ -321,6 +330,9 @@ impl Tx<'_> {
         )?;
         if i.status != ItemStatus::InProgress {
             self.db.execute("DELETE FROM item_chunk WHERE item_id = ?1", [&i.id])?;
+        }
+        if i.kind == ItemKind::Agent {
+            self.changed.insert(thread_id.to_owned());
         }
         self.emit(thread_id, Event::Item { item: i.clone() });
         Ok(())
@@ -611,6 +623,13 @@ pub fn summary(db: &Connection, id: &str) -> Result<ThreadSummary> {
         .optional()?;
     let approvals = turn.as_ref().map(|t| approvals(db, &t.0)).transpose()?.unwrap_or_default();
     let (status, error, updated_at) = turn.map_or((None, None, created_at), |(_, s, e, at)| (Some(s), e, at));
+    // One that the user did not allow never started.
+    let sql = "SELECT count(*), coalesce(sum(item.status = 'in_progress'), 0) FROM turn
+               JOIN item ON item.turn_id = turn.id
+               WHERE thread_id = ?1 AND item.kind = 'agent' AND item.status <> 'declined'";
+    let subagents = db
+        .prepare_cached(sql)?
+        .query_row([id], |r| Ok(Subagents { total: r.get(0)?, working: r.get(1)? }))?;
     Ok(ThreadSummary {
         thread,
         title: title(&named),
@@ -621,6 +640,7 @@ pub fn summary(db: &Connection, id: &str) -> Result<ThreadSummary> {
         created_at,
         updated_at,
         parent,
+        subagents,
     })
 }
 

@@ -1027,3 +1027,25 @@ async fn a_client_can_end_the_daemon() {
     assert!(c.daemon.wait().unwrap().success());
     assert!(!c.dir.path().join("home/daemon.json").exists());
 }
+
+#[tokio::test]
+async fn subagents_are_counted_while_they_work_and_after() {
+    let mut c = Crash::new(Provider::Claude, "subagents", "").await;
+    let mut client = c.client().await;
+    let first: HubSnapshot = client.call("hub.watch", json!({})).await.unwrap();
+    assert_eq!(first.threads[0].subagents, Subagents::default());
+    c.send(&new_id()).await.unwrap();
+    let mut seen = Vec::new();
+    let mut until = async |want: Subagents| {
+        while seen.last() != Some(&want) {
+            let next = tokio::time::timeout(Duration::from_secs(20), client.event()).await;
+            if let Event::Thread { summary } = next.expect("news about the subagents").unwrap().event {
+                seen.push(summary.subagents);
+            }
+        }
+    };
+    until(Subagents { total: 2, working: 2 }).await;
+    until(Subagents { total: 2, working: 1 }).await;
+    c.stop().await;
+    until(Subagents { total: 2, working: 0 }).await;
+}

@@ -154,6 +154,16 @@ impl State {
         groups
     }
 
+    /// How many agents a thread started, and how many of them work: its provider's own, and threads.
+    pub fn agents(&self, id: &str) -> Subagents {
+        let mut all = self.threads.get(id).map(|t| t.subagents).unwrap_or_default();
+        for child in self.threads.values().filter(|t| t.parent.as_deref() == Some(id)) {
+            all.total += 1;
+            all.working += u32::from(child.status.is_some_and(|s| !s.is_over()));
+        }
+        all
+    }
+
     pub fn rows(&self) -> Vec<Row> {
         let Some(open) = &self.open else { return vec![] };
         let mut children: Vec<_> =

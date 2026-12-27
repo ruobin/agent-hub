@@ -173,6 +173,16 @@ fn standing(t: &ThreadSummary) -> &'static str {
     }
 }
 
+/// "2 agents, 1 working", or nothing for a thread that works alone.
+fn agents(n: Subagents) -> Option<String> {
+    let total = match n.total {
+        0 => return None,
+        1 => "1 agent".to_owned(),
+        n => format!("{n} agents"),
+    };
+    Some(if n.working > 0 { format!("{total}, {} working", n.working) } else { total })
+}
+
 fn mono(cx: &App) -> Div {
     div().font_family(cx.theme().mono_font_family.clone()).text_size(px(12.5)).line_height(px(20.))
 }
@@ -477,7 +487,11 @@ impl Desk {
                     .flex_1()
                     .min_w_0()
                     .child(div().truncate().font_medium().child(title))
-                    .child(quiet(about, cx).text_size(px(12.)).truncate()),
+                    .child(quiet(about, cx).text_size(px(12.)).truncate())
+                    .children(agents(self.state.agents(&t.thread.id)).map(|n| {
+                        let id = SharedString::from(format!("agents-{}", t.thread.id));
+                        div().id(id).test_support().child(quiet(n, cx).text_size(px(12.)))
+                    })),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)))
     }
@@ -550,6 +564,7 @@ impl Desk {
         let place = t.worktree.as_ref().map(|w| w.branch.clone());
         let about = [
             Some(agent(t.provider).to_owned()),
+            agents(self.state.agents(&t.id)),
             t.model.clone(),
             Some(access.into()),
             Some(t.cwd.clone()),
@@ -652,6 +667,7 @@ impl Desk {
         let (mut name, title) = match item.kind {
             ItemKind::Command => (if running { "Runs" } else { "Ran" }, first(&item.title)),
             ItemKind::FileChange => ("Edited", short_path(&item.title, &open.thread.cwd)),
+            ItemKind::Agent => ("Agent", first(&item.title)),
             ItemKind::Reasoning => ("Thought", first(&item.text)),
             _ => ("Used", first(&item.title)),
         };
@@ -676,6 +692,8 @@ impl Desk {
                 (added, removed) => format!("+{added} −{removed}"),
             },
             _ if item.kind == ItemKind::Reasoning => String::new(),
+            // The others do not tell when it ends.
+            _ if item.kind == ItemKind::Agent && open.thread.provider != Provider::Claude => "started".into(),
             _ => "done".into(),
         };
         let shown = self.unfolded.contains(id);

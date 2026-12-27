@@ -77,6 +77,18 @@ impl Fake {
             let message = json!({ "id": "m", "stop_reason": "tool_use", "content": [block] });
             json!({ "type": "assistant", "parent_tool_use_id": null, "message": message })
         };
+        if mode == "subagents" {
+            // Both are announced, and then the first one ends.
+            let start = |id: &str| json!({ "type": "tool_use", "id": id, "name": "Agent", "input": { "description": id } });
+            for id in ["one", "two"] {
+                let message = json!({ "id": id, "stop_reason": "tool_use", "content": [start(id)] });
+                say(json!({ "type": "assistant", "parent_tool_use_id": null, "message": message }));
+            }
+            let end = json!({ "type": "tool_result", "tool_use_id": "one", "content": "found it" });
+            return say(
+                json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [end] } }),
+            );
+        }
         if mode == "ask" {
             say(bash("rm thing"));
             let always = |kind: &str| json!({ "type": kind, "destination": "localSettings" });

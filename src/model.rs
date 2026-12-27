@@ -57,6 +57,8 @@ text_enum!(ItemKind {
     Reasoning = "reasoning",
     Command = "command",
     FileChange = "file_change",
+    /// One of the provider's own subagents. Those that we start are threads.
+    Agent = "agent",
     Other = "other",
 });
 text_enum!(ItemStatus {
@@ -247,6 +249,16 @@ pub struct ThreadSummary {
     pub updated_at: i64,
     /// The thread that delegated this one.
     pub parent: Option<String>,
+    #[serde(default)]
+    pub subagents: Subagents,
+}
+
+/// The provider's own subagents, in all of a thread's turns. Threads it delegated to are not among them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subagents {
+    pub total: u32,
+    /// Only Claude tells when one ends. Those of the others never count as working.
+    pub working: u32,
 }
 
 const MAX_TITLE: usize = 120;

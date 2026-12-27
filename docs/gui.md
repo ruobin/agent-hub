@@ -9,6 +9,8 @@ A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-de
 
 - **Thread list,** in three groups: Needs you, Working, Finished. A delegated thread sits under the one that
   asked for it.
+- **How many agents a thread started,** and how many of them work, in the list and above the conversation. It counts
+  threads it delegated to, unless they are archived, and the provider's own subagents, but not what those start.
 - **Conversation,** live. Commands and file changes are one line each, and open on a click.
 - **Approvals,** all in one place, and also above the prompt box of the thread they belong to. A parent thread
   shows its children's too. There is no "allow all" button.
@@ -40,6 +42,14 @@ A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-de
 - There is none for turns that you stopped, for the end of delegated threads, or when the app is not open.
 - macOS asks whether the app may notify when you send your first prompt from it.
 - It is a second crate in this repository, `app/`, so the daemon builds without GPUI.
+
+**The provider's own subagents,** seen with real agents on 2026-12-27:
+
+| Provider | What it reports |
+|---|---|
+| Claude | Start and end |
+| Antigravity | Only the start, so they never count as working |
+| Codex | Not seen: it ran the commands itself when asked for subagents. The code follows its schema, and counts starts only |
 
 ## What the daemon offers it
 

@@ -190,7 +190,45 @@ pub fn item(v: &Value) -> Option<AgentItem> {
             item.title = "plan".into();
             item.text = Some(text("text"));
         }
+        // A subagent may be reported as either or both of these. Its own ID makes them one item.
+        "collabAgentToolCall" if v["tool"] == "spawnAgent" && item.status != ItemStatus::Failed => {
+            // Until it has started there is no ID, and maybe no subagent.
+            started_agent(&mut item, v["receiverThreadIds"][0].as_str()?, text("prompt"));
+        }
+        "subAgentActivity" if v["kind"] == "started" => {
+            started_agent(&mut item, v["agentThreadId"].as_str()?, text("agentPath"));
+        }
         other => item.title = other.to_owned(),
     }
     Some(item)
+}
+
+fn started_agent(item: &mut AgentItem, id: &str, title: String) {
+    item.native_id = format!("agent-{id}");
+    item.kind = ItemKind::Agent;
+    item.status = ItemStatus::Completed;
+    item.title = title;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Made from Codex's schema. The real one has not started a subagent for us yet.
+    #[test]
+    fn a_subagent_is_one_item_however_it_is_reported() {
+        let call = |status: &str, to: &[&str]| {
+            json!({ "type": "collabAgentToolCall", "id": "c", "tool": "spawnAgent", "status": status,
+                "prompt": "look", "senderThreadId": "s", "receiverThreadIds": to, "agentsStates": {} })
+        };
+        assert!(item(&call("inProgress", &[])).is_none());
+        let spawned = item(&call("completed", &["t"])).unwrap();
+        assert_eq!((spawned.kind, spawned.title.as_str()), (ItemKind::Agent, "look"));
+        let mut activity = json!({ "type": "subAgentActivity", "id": "a", "kind": "started",
+            "agentThreadId": "t", "agentPath": "/root/look" });
+        assert_eq!(item(&activity).unwrap().native_id, spawned.native_id);
+        activity["kind"] = json!("completed");
+        assert_eq!(item(&activity).unwrap().kind, ItemKind::Other);
+        assert_eq!(item(&call("failed", &[])).unwrap().kind, ItemKind::Other);
+    }
 }

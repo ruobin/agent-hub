@@ -114,3 +114,18 @@ fn folders_are_those_the_threads_were_made_for() {
     assert_eq!(s.folders(9), ["/code/shop/api", "/code/shop", "/w"]);
     assert_eq!(s.folders(1).len(), 1);
 }
+
+#[test]
+fn agents_are_the_providers_own_and_the_threads_it_started() {
+    let mut a = thread("a", Some("running"), 1, None, false);
+    a.subagents = Subagents { total: 2, working: 1 };
+    let b = thread("b", Some("running"), 2, Some("a"), true);
+    let c = thread("c", Some("completed"), 3, Some("a"), false);
+    let s = list(vec![a, b, c]);
+    assert_eq!(s.agents("a"), Subagents { total: 4, working: 2 });
+    assert_eq!(s.agents("b"), Subagents::default());
+    // A daemon from before this says nothing about them.
+    let mut old = serde_json::to_value(&s.threads["a"]).unwrap();
+    old.as_object_mut().unwrap().remove("subagents");
+    assert_eq!(serde_json::from_value::<ThreadSummary>(old).unwrap().subagents, Subagents::default());
+}

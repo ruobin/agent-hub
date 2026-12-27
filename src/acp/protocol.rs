@@ -148,6 +148,13 @@ pub fn tool_item(u: &Value) -> Option<AgentItem> {
             let diffs = content().filter(|c| c["type"] == "diff");
             item.text = Some(diffs.map(|c| diff(&text(&c["oldText"]), &text(&c["newText"]))).collect());
         }
+        // It is completed at once, while the subagent works on. Its end is not reported.
+        _ if u["name"] == "invoke_subagent" => {
+            item.kind = ItemKind::Agent;
+            if let Some(role) = u["rawInput"]["Role"].as_str() {
+                item.title = role.to_owned();
+            }
+        }
         _ => {}
     }
     let failed = match u["status"].as_str() {
@@ -279,5 +286,17 @@ mod tests {
         assert!(ask("call_mcp_tool", "agent-hub", "delegate_task"));
         assert!(!ask("call_mcp_tool", "agent-hub", "other") && !ask("call_mcp_tool", "x", "delegate_task"));
         assert!(!ask("run_command", "agent-hub", "delegate_task"));
+    }
+
+    #[test]
+    fn a_subagent_has_its_own_kind() {
+        // As Antigravity sent it, without the prompt.
+        let mut u = json!({ "sessionUpdate": "tool_call", "toolCallId": "c", "name": "invoke_subagent",
+            "status": "in_progress", "kind": "other", "title": "Run invoke_subagent",
+            "rawInput": { "Role": "First Word Responder", "TypeName": "research" } });
+        let item = tool_item(&u).unwrap();
+        assert_eq!((item.kind, item.title.as_str()), (ItemKind::Agent, "First Word Responder"));
+        u["name"] = json!("manage_subagents");
+        assert_eq!(tool_item(&u).unwrap().kind, ItemKind::Other);
     }
 }

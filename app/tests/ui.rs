@@ -522,3 +522,14 @@ fn tells_what_happens_while_the_user_is_elsewhere(cx: &mut TestAppContext) {
     app.send(News::Thread(summary("b", "failed", 6)));
     assert_eq!(told(&mut app).len(), 3, "the user is looking");
 }
+
+#[gpui_kit::test]
+fn the_list_shows_how_many_agents_a_thread_started(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "running", 1), summary("b", "running", 1)]);
+    assert!(!app.shows("agents-a"));
+    let subagents = Subagents { total: 1, working: 1 };
+    app.send(News::Thread(ThreadSummary { subagents, ..summary("a", "running", 1) }));
+    assert!(app.shows("agents-a"));
+    assert!(!app.shows("agents-b"));
+}
