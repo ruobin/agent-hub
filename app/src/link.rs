@@ -4,6 +4,7 @@
 use agent_hub::client::Client;
 use agent_hub::model::*;
 use anyhow::{Result, bail};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -12,8 +13,29 @@ const RETRY: Duration = Duration::from_secs(1);
 /// How much of a command's output to show at first.
 const OUTPUT_BYTES: u64 = 64 * 1024;
 
+/// Something the user asked for, to match the answer with it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// A new thread, by its ID.
+    New(String),
+    /// The prompt written for this thread.
+    Send(String),
+    /// The prompt of this turn, once more.
+    Again(String),
+    /// This thread.
+    Stop(String),
+    /// This approval.
+    Answer(String),
+}
+
 #[derive(Debug)]
 pub enum Ask {
+    /// Change something. Nothing here is ever sent twice by itself.
+    Do {
+        key: Key,
+        method: &'static str,
+        params: Value,
+    },
     /// Follow this thread, instead of the one before.
     Open(String),
     Older {
@@ -27,15 +49,29 @@ pub enum Ask {
 
 #[derive(Debug)]
 pub enum News {
+    /// If the connection was lost, an error does not mean that nothing happened.
+    Done {
+        key: Key,
+        result: Result<(), String>,
+    },
     Threads(HubSnapshot),
     Thread(ThreadSummary),
     Offline(String),
     Opened(Snapshot),
     Event(Envelope),
-    Older { before: String, page: Page },
+    Older {
+        before: String,
+        page: Page,
+    },
     NoOlder,
-    Output { item_id: String, end: OutputEnd },
-    NoOutput { item_id: String, why: String },
+    Output {
+        item_id: String,
+        end: OutputEnd,
+    },
+    NoOutput {
+        item_id: String,
+        why: String,
+    },
 }
 
 pub struct Link {
@@ -71,6 +107,15 @@ async fn run(home: PathBuf, news: mpsc::Sender<News>, mut asks: mpsc::UnboundedR
     let mut open: Option<(tokio::task::JoinHandle<()>, mpsc::UnboundedSender<Ask>)> = None;
     while let Some(ask) = asks.recv().await {
         match ask {
+            // On a connection of its own, because making a worktree can take a while.
+            Ask::Do { key, method, params } => {
+                let (home, news) = (home.clone(), news.clone());
+                tokio::spawn(async move {
+                    let done = async { Client::connect(&home).await?.call::<Value>(method, params).await };
+                    let result = done.await.map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let _ = news.send(News::Done { key, result }).await;
+                });
+            }
             Ask::Open(id) => {
                 if let Some((task, _)) = open.take() {
                     task.abort();
@@ -130,7 +175,7 @@ async fn thread(
             ask = asks.recv() => {
                 let answer = match ask {
                     None => return Ok(()),
-                    Some(Ask::Open(_)) => unreachable!("handled by the caller"),
+                    Some(Ask::Open(_) | Ask::Do { .. }) => unreachable!("handled by the caller"),
                     Some(Ask::Older { thread_id, before }) => {
                         let p = serde_json::json!({ "thread_id": thread_id, "before": before });
                         match client.call("thread.history", p).await {

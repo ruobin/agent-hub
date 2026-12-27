@@ -195,11 +195,11 @@ async fn main() {
     tokio::spawn(api::serve(listener, hub.clone(), address.token));
     println!("ready");
     // One thread goes on writing.
-    for n in 0usize.. {
+    for n in (0..6).cycle() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let word =
             ["Most ", "of the time ", "goes to ", "`sync.test.ts`, ", "which waits ", "for real timers.\n\n"]
-                [n % 6];
+                [n];
         let (thread, id) = (busy.thread_id.clone(), streamed.id.clone());
         hub.store
             .stream(move |s| {

@@ -1,20 +1,28 @@
 //! The window: the list of threads on the left, and one conversation.
 
-use crate::link::{Ask, Link, News};
+mod approvals;
+mod new_thread;
+mod prompt;
+
+use crate::link::{Ask, Key, Link, News};
 use crate::state::{Family, Group, Row, State, group};
 use crate::text::{changes, last_lines, plain, short_path};
 use agent_hub::model::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogId;
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, Theme, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Hsla, ImageSource,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Hsla,
+    ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, TestSupportExt as _,
-    Window, div, px, rgb,
+    Window, actions, div, px, rgb,
 };
+pub use new_thread::Form;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -25,7 +33,10 @@ const FINISHED: usize = 50;
 const MAX_LINES: usize = 300;
 const MAX_PROMPT: usize = 3000;
 
+actions!(agent_hub, [NewThread]);
+
 pub struct Desk {
+    focus: FocusHandle,
     state: State,
     asks: UnboundedSender<Ask>,
     selected: Option<String>,
@@ -37,8 +48,31 @@ pub struct Desk {
     unfolded: HashSet<String>,
     loading_older: bool,
     finished_shown: usize,
+    /// Shows all approvals instead of a conversation.
+    inbox: bool,
+    /// Asked for, and not answered yet.
+    busy: HashSet<Key>,
+    problems: HashMap<Key, String>,
+    input: Entity<TextareaState>,
+    /// The prompt box should get the keyboard once the thread is there. Before that it is not drawn.
+    focus_input: bool,
+    /// What was written for the threads that are not open.
+    drafts: HashMap<String, String>,
+    /// The turn's ID and prompt that a thread's next turn has, until the daemon is known to have it.
+    /// Sending the same prompt again then cannot run it twice.
+    sending: HashMap<String, (String, String)>,
+    /// The same for turns to repeat: the ID of the new one. Kept, since its news may come late.
+    again: HashMap<String, String>,
+    /// The approvals on show. Their buttons rest for a moment when these change, so that a click
+    /// meant for one that just left does not answer the next.
+    on_show: (bool, Vec<String>),
+    settled: bool,
+    _settle: Option<Task<()>>,
+    /// Stays while hidden, so that nothing written in it is lost.
+    form: Option<Entity<Form>>,
+    dialog: Option<DialogId>,
     _news: Task<()>,
-    _appearance: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 struct Colors {
@@ -73,7 +107,11 @@ fn set_theme(window: &mut Window, cx: &mut App) {
     Theme::update(cx, |theme| {
         let light = ["#ffffff", "#f1f1f4", "#f7f7f9", "#d9d9e0", "#1a1a1f", "#5f5f6b"];
         let dark = ["#1b1b1e", "#242428", "#2c2c32", "#3a3a42", "#efeff2", "#a9a9b4"];
-        for (config, colors) in [(&mut theme.light_theme, light), (&mut theme.dark_theme, dark)] {
+        let themes = [
+            (&mut theme.light_theme, light, ["#1f5fd0", "#ffffff", "#1a50b0"]),
+            (&mut theme.dark_theme, dark, ["#7db0ff", "#0b1a33", "#9cc3ff"]),
+        ];
+        for (config, colors, go) in themes {
             let [background, side, raised, line, ink, quiet] = colors.map(|c| Some(SharedString::from(c)));
             let c = &mut Rc::make_mut(config).colors;
             c.background = background.clone();
@@ -86,6 +124,13 @@ fn set_theme(window: &mut Window, cx: &mut App) {
             c.border = line.clone();
             c.table_row_border = line.clone();
             c.accent = line;
+            let [go, go_ink, go_hover] = go.map(|c| Some(SharedString::from(c)));
+            c.primary = go.clone();
+            c.primary_foreground = go_ink.clone();
+            c.button_primary = go;
+            c.button_primary_foreground = go_ink;
+            c.button_primary_hover = go_hover.clone();
+            c.button_primary_active = go_hover;
             c.foreground = ink.clone();
             c.popover_foreground = ink;
             c.muted_foreground = quiet.clone();
@@ -123,6 +168,11 @@ fn mono(cx: &App) -> Div {
     div().font_family(cx.theme().mono_font_family.clone()).text_size(px(12.5)).line_height(px(20.))
 }
 
+/// A button that is not the main one.
+fn second(id: impl Into<ElementId>, cx: &App) -> Button {
+    Button::new(id).outline().border_1().border_color(cx.theme().border).bg(cx.theme().background)
+}
+
 fn quiet(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_size(px(13.)).text_color(cx.theme().muted_foreground).child(text.into())
 }
@@ -134,23 +184,32 @@ impl Desk {
             Theme::sync_system_appearance(Some(window), cx);
         });
         let Link { mut news, asks } = link;
-        let listen = cx.spawn(async move |this, cx| {
+        let listen = cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = news.recv().await {
-                let done = this.update(cx, |this, cx| {
-                    this.apply(first);
+                let done = this.update_in(cx, |this, window, cx| {
+                    this.apply(first, window, cx);
                     // All that has come meanwhile makes one new picture.
                     for _ in 0..500 {
                         let Ok(next) = news.try_recv() else { break };
-                        this.apply(next);
+                        this.apply(next, window, cx);
                     }
-                    this.refresh(cx);
+                    this.refresh(window, cx);
                 });
                 if done.is_err() {
                     return;
                 }
             }
         });
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true));
+        let entered = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        });
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         Self {
+            focus,
             state: State::default(),
             asks,
             selected: None,
@@ -160,12 +219,28 @@ impl Desk {
             unfolded: HashSet::new(),
             loading_older: false,
             finished_shown: FINISHED,
+            inbox: false,
+            busy: HashSet::new(),
+            problems: HashMap::new(),
+            input,
+            focus_input: false,
+            drafts: HashMap::new(),
+            sending: HashMap::new(),
+            again: HashMap::new(),
+            on_show: Default::default(),
+            settled: true,
+            _settle: None,
+            form: None,
+            dialog: None,
             _news: listen,
-            _appearance: appearance,
+            _subscriptions: vec![appearance, entered],
         }
     }
 
-    fn apply(&mut self, news: News) {
+    fn apply(&mut self, news: News, window: &mut Window, cx: &mut Context<Self>) {
+        if let News::Done { key, result } = news {
+            return self.done(key, result, window, cx);
+        }
         // An answer about the thread before may still be on its way.
         if let News::Opened(s) = &news
             && self.selected.as_ref() != Some(&s.thread.id)
@@ -173,6 +248,45 @@ impl Desk {
             return;
         }
         self.state.apply(news);
+    }
+
+    /// Asks the daemon for something, unless that is already on its way.
+    fn ask(&mut self, key: Key, method: &'static str, params: Value, cx: &mut Context<Self>) {
+        if self.state.offline.is_none() && self.busy.insert(key.clone()) {
+            self.problems.remove(&key);
+            let _ = self.asks.send(Ask::Do { key, method, params });
+            cx.notify();
+        }
+    }
+
+    fn done(&mut self, key: Key, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy.remove(&key);
+        match (key, result) {
+            (Key::New(_), Err(why)) => {
+                if let Some(form) = &self.form {
+                    form.update(cx, |form, cx| form.failed(plain(&why), cx));
+                }
+            }
+            (key, Err(why)) => {
+                self.problems.insert(key, plain(&why));
+            }
+            (Key::New(id), Ok(())) => {
+                if self.created(id, window, cx) {
+                    self.send(window, cx);
+                }
+            }
+            (Key::Send(thread), Ok(())) => self.sent(&thread, window, cx),
+            // The change itself comes with the news.
+            (Key::Again(_) | Key::Stop(_) | Key::Answer(_), Ok(())) => {}
+        }
+    }
+
+    pub fn input(&self) -> &Entity<TextareaState> {
+        &self.input
+    }
+
+    pub fn form(&self) -> Option<&Entity<Form>> {
+        self.form.as_ref()
     }
 
     pub fn state(&self) -> &State {
@@ -191,10 +305,21 @@ impl Desk {
         &self.scroller
     }
 
-    fn select(&mut self, id: String, cx: &mut Context<Self>) {
+    fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.inbox = false;
+        self.settle(cx);
+        cx.notify();
         if self.selected.as_ref() == Some(&id) {
             return;
         }
+        let draft = self.drafts.remove(&id).unwrap_or_default();
+        let old = self.input.read(cx).value().to_string();
+        if let Some(before) = self.selected.take()
+            && !old.is_empty()
+        {
+            self.drafts.insert(before, old);
+        }
+        self.input.update(cx, |input, cx| input.set_value(draft, window, cx));
         self.state.open = None;
         self.texts.clear();
         self.unfolded.clear();
@@ -203,17 +328,24 @@ impl Desk {
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         let _ = self.asks.send(Ask::Open(id.clone()));
         self.selected = Some(id);
-        cx.notify();
+        self.focus_input = true;
     }
 
     /// Brings the rows and texts in line with the state.
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.selected.is_none() {
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice_what_arrived(window, cx);
+        self.settle(cx);
+        // A new thread opens with its task, once the daemon has made it.
+        if self.selected.is_none() && !self.busy.iter().any(|k| matches!(k, Key::New(_))) {
             let first =
                 self.state.groups().iter().flat_map(|(_, f)| f).next().map(|f| f.parent.thread.id.clone());
             if let Some(id) = first {
-                self.select(id, cx);
+                self.select(id, window, cx);
             }
+        }
+        if self.focus_input && self.state.open.is_some() {
+            self.focus_input = false;
+            self.focus_prompt(window, cx);
         }
         let new = self.state.rows();
         let changed = self.state.open.as_mut().map(|c| c.take_changed()).unwrap_or_default();
@@ -281,7 +413,7 @@ impl Desk {
 
     fn thread_row(&self, t: &ThreadSummary, child: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = colors(cx);
-        let on = self.selected.as_ref() == Some(&t.thread.id);
+        let on = !self.inbox && self.selected.as_ref() == Some(&t.thread.id);
         let color = match group(t) {
             Group::NeedsYou => c.ask,
             Group::Working => c.work,
@@ -318,7 +450,7 @@ impl Desk {
                     .child(div().truncate().font_medium().child(title))
                     .child(quiet(about, cx).text_size(px(12.)).truncate()),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)))
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -354,10 +486,7 @@ impl Desk {
             }
         }
         if empty && self.state.loaded {
-            let hint = "No threads yet. Start one in a terminal:";
-            list = list
-                .child(quiet(hint, cx).px_2().pt_4())
-                .child(mono(cx).px_2().child("hub new --cwd <folder>"));
+            list = list.child(quiet("No threads yet", cx).px_2().pt_4());
         }
         let status = if self.state.offline.is_some() { "Daemon stopped" } else { "Daemon running" };
         v_flex()
@@ -367,6 +496,7 @@ impl Desk {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().border)
+            .child(self.sidebar_top(cx))
             .child(list)
             .child(
                 quiet(if self.state.loaded { status } else { "Connecting" }, cx)
@@ -404,62 +534,6 @@ impl Desk {
             .border_color(cx.theme().border)
             .child(div().text_size(px(17.)).font_semibold().truncate().child(title))
             .child(quiet(about.into_iter().flatten().collect::<Vec<_>>().join("  ·  "), cx).truncate())
-    }
-
-    /// What waits for an answer, and how to give it for now.
-    fn approvals(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = colors(cx);
-        let mut all = v_flex().gap(px(10.));
-        for (from, a) in self.state.open_approvals() {
-            let what = if a.kind == ItemKind::Command { "Run a command?" } else { "Allow this?" };
-            let what = match from {
-                Some(t) => format!("{}, working for this thread, asks: {what}", agent(t.thread.provider)),
-                None => what.into(),
-            };
-            let command = format!("hub approve {}", &a.id[..8.min(a.id.len())]);
-            let copy = command.clone();
-            let detail = plain(&a.detail);
-            let (shown, before) = last_lines(&detail, 12);
-            all = all.child(
-                h_flex()
-                    .id(SharedString::from(format!("approval-{}", a.id)))
-                    .test_support()
-                    .gap_4()
-                    .px_4()
-                    .py(px(10.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(c.ask)
-                    .bg(c.ask_background)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().font_semibold().child(what))
-                            .when(before > 0, |d| d.child(quiet(format!("{before} lines before these"), cx)))
-                            .child(mono(cx).child(shown.to_owned()))
-                            .children(a.reason.clone().map(|r| div().text_size(px(13.)).child(r))),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_none()
-                            .items_end()
-                            .gap_1()
-                            .child(quiet("Answer in a terminal", cx))
-                            .child(
-                                Button::new(SharedString::from(format!("copy-{}", a.id)))
-                                    .outline()
-                                    .small()
-                                    .label(command)
-                                    .tooltip("Copy")
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                    }),
-                            ),
-                    ),
-            );
-        }
-        all
     }
 
     fn row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -673,7 +747,7 @@ impl Desk {
                 t.title
             )))
             .child(quiet(standing(t), cx).flex_none())
-            .on_click(cx.listener(move |this, _, _, cx| this.select(key.clone(), cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.select(key.clone(), window, cx)))
             .into_any_element()
     }
 
@@ -696,12 +770,13 @@ impl Desk {
             TurnStatus::Completed => return div().into_any_element(),
         };
         let title = div().text_color(color).child(title);
-        if !turn.status.is_over() || (turn.error.is_none() && turn.status == TurnStatus::Interrupted) {
+        if !turn.status.is_over() {
             return title.into_any_element();
         }
-        let retry =
-            format!("To send the prompt again: hub retry {}", &open.thread.id[..8.min(open.thread.id.len())]);
         let last = open.turns.last().is_some_and(|t| t.id == turn.id);
+        if turn.error.is_none() && turn.status == TurnStatus::Interrupted {
+            return title.when(last, |d| d.child(self.again_button(turn, cx))).into_any_element();
+        }
         v_flex()
             .gap_1()
             .px_4()
@@ -713,7 +788,7 @@ impl Desk {
             .child(title.font_semibold())
             .children(turn.error.as_ref().map(|e| quiet(plain(e), cx)))
             .when(turn.status == TurnStatus::NeedsReview, |d| d.child(quiet("Look at the folder first.", cx)))
-            .when(last, |d| d.child(quiet(retry, cx)))
+            .when(last, |d| d.child(self.again_button(turn, cx)))
             .into_any_element()
     }
 }
@@ -745,22 +820,28 @@ impl Render for Desk {
                     .child(mono(cx).child("hub daemon")),
             );
         }
-        if let Some(open) = &self.state.open {
+        if self.inbox {
+            main = main.child(self.inbox(cx));
+        } else if let Some(open) = &self.state.open {
             main = main.child(self.header(&open.thread, cx));
             let desk = cx.entity().downgrade();
             let rows = MessageScroller::new("conversation", self.scroller.clone(), move |ix, _, cx| {
                 desk.update(cx, |desk, cx| desk.row(ix, cx)).unwrap_or_else(|_| div().into_any_element())
             });
-            main = main.child(
-                div().flex_1().min_h_0().child(rows.with_row_style(StyleRefinement::default().py(px(6.)))),
+            let rows = rows.with_row_style(StyleRefinement::default().py(px(6.)));
+            let below = v_flex().w_full().max_w(px(800.)).mx_auto().gap(px(10.));
+            main = main.child(div().flex_1().min_h_0().child(rows)).child(
+                div()
+                    .px(px(28.))
+                    .pt_2()
+                    .pb_4()
+                    .child(below.children(self.approvals(cx)).child(self.prompt_box(cx))),
             );
-            if !self.state.open_approvals().is_empty() {
-                let asks = div().w_full().max_w(px(800.)).mx_auto().child(self.approvals(cx));
-                main = main.child(div().px(px(28.)).py_4().child(asks));
-            }
         }
         v_flex()
             .size_full()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &NewThread, window, cx| this.open_form(window, cx)))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .text_size(px(14.))

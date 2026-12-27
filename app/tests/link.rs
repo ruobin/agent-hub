@@ -4,7 +4,7 @@ use agent_hub::api::{self, ADDRESS_FILE};
 use agent_hub::hub::{Config, Hub};
 use agent_hub::model::*;
 use agent_hub::store::Stream;
-use agent_hub_app::link::{self, Ask, Link};
+use agent_hub_app::link::{self, Ask, Key, Link, News};
 use agent_hub_app::state::State;
 use std::path::Path;
 use std::sync::Arc;
@@ -273,4 +273,39 @@ fn output_opened_midway_goes_on_live() {
     let output = |s: &State| s.open.as_ref().unwrap().outputs.get(&item.id).map(|o| o.text.clone());
     app.until("the output", |s| output(s).is_some_and(|o| o.len() >= all.len()));
     assert_eq!(output(&app.state).unwrap(), all);
+}
+
+#[test]
+fn what_the_window_asks_for_reaches_the_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(home.path());
+    let mut app = App::new(home.path());
+    app.until("the list", |s| s.loaded);
+    let key = Key::New("x".into());
+    let mut call = |method: &'static str, params: serde_json::Value| {
+        app.link.asks.send(Ask::Do { key: key.clone(), method, params }).unwrap();
+        daemon.run(async {
+            loop {
+                match app.link.news.recv().await.unwrap() {
+                    News::Done { key: k, result } if k == key => return result,
+                    news => app.state.apply(news),
+                }
+            }
+        })
+    };
+    let thread = |cwd: &str| {
+        serde_json::json!({ "id": "11111111-aaaa", "provider": "codex", "cwd": cwd, "model": null, "effort": null,
+            "access": "workspace", "native_id": null, "worktree": null, "delegate": false, "parent_turn": null })
+    };
+    assert!(call("thread.new", thread("/does/not/exist")).unwrap_err().contains("/does/not/exist"));
+    call("thread.new", thread("/tmp")).unwrap();
+    // The same turn twice is one turn.
+    let send = serde_json::json!({ "thread_id": "11111111-aaaa", "turn_id": "t1", "prompt": "hello" });
+    call("turn.send", send.clone()).unwrap();
+    call("turn.send", send).unwrap();
+    call("thread.stop", serde_json::json!({ "thread_id": "11111111-aaaa" })).unwrap();
+    let decision = serde_json::json!({ "approval_id": "none", "decision": Decision::AcceptForSession });
+    assert!(call("approval.answer", decision).unwrap_err().contains("no approval"));
+    let snapshot = daemon.run(daemon.hub.snapshot("11111111-aaaa".into())).unwrap();
+    assert_eq!(snapshot.turns.len(), 1);
 }

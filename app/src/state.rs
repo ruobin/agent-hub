@@ -3,6 +3,7 @@
 use crate::link::News;
 use agent_hub::model::*;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// Output that is kept for a command on show. The rest is in the daemon's file.
 const MAX_OUTPUT: usize = 256 * 1024;
@@ -125,7 +126,7 @@ impl State {
                     open.outputs.insert(item_id, Output { seq: u64::MAX, text, whole: true });
                 }
             }
-            News::NoOlder => {}
+            News::NoOlder | News::Done { .. } => {}
         }
     }
 
@@ -175,6 +176,26 @@ impl State {
         rows
     }
 
+    /// What waits for an answer anywhere, those of the oldest thread first.
+    pub fn all_approvals(&self) -> Vec<(&ThreadSummary, &Approval)> {
+        let mut threads: Vec<_> = self.threads.values().collect();
+        threads.sort_by_key(|t| (t.created_at, &t.thread.id));
+        threads.into_iter().flat_map(|t| t.approvals.iter().map(move |a| (t, a))).collect()
+    }
+
+    /// Folders that were used lately, the last one first.
+    pub fn folders(&self, max: usize) -> Vec<String> {
+        let mut threads: Vec<_> = self.threads.values().filter(|t| t.parent.is_none()).collect();
+        threads.sort_by_key(|t| (std::cmp::Reverse(t.updated_at), &t.thread.id));
+        let mut folders = Vec::new();
+        for folder in threads.into_iter().map(|t| origin(&t.thread)) {
+            if folders.len() < max && !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
+
     /// What waits for an answer in the open thread, and in those it delegated to.
     pub fn open_approvals(&self) -> Vec<(Option<&ThreadSummary>, &Approval)> {
         let Some(open) = &self.open else { return vec![] };
@@ -184,6 +205,15 @@ impl State {
         let theirs = children.into_iter().flat_map(|c| c.approvals.iter().map(move |a| (Some(c), a)));
         open.approvals.iter().map(|a| (None, a)).chain(theirs).collect()
     }
+}
+
+/// The folder a thread was made for, also if it works in a worktree.
+pub fn origin(t: &Thread) -> String {
+    let made_for = t.worktree.as_ref().and_then(|w| {
+        let inside = Path::new(&t.cwd).strip_prefix(&w.path).ok()?;
+        Some(Path::new(&w.repo).parent()?.join(inside).to_string_lossy().trim_end_matches('/').to_owned())
+    });
+    made_for.unwrap_or_else(|| t.cwd.clone())
 }
 
 /// Some agents send empty thoughts and messages.
@@ -288,6 +318,11 @@ impl Conversation {
 
     pub fn turn(&self, id: &str) -> Option<&Turn> {
         self.turns.iter().find(|t| t.id == id)
+    }
+
+    /// A turn is at work or waits.
+    pub fn busy(&self) -> bool {
+        self.turns.iter().any(|t| !t.status.is_over())
     }
 
     pub fn take_changed(&mut self) -> HashSet<String> {

@@ -1,14 +1,15 @@
 //! Draws the real window without a screen, feeds it news by hand and clicks in it.
 
 use agent_hub::model::*;
-use agent_hub_app::link::{Ask, Link, News};
+use agent_hub_app::link::{Ask, Key, Link, News};
 use agent_hub_app::ui::Desk;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, ElementId, Entity, SharedString, TestAppContext, VisualTestContext, px, size,
+    AppContext as _, ElementId, Entity, Focusable as _, SharedString, TestAppContext, VisualTestContext, px,
+    size,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver, channel, unbounded_channel};
 
 struct App<'a> {
@@ -53,6 +54,44 @@ impl<'a> App<'a> {
     fn shows(&mut self, id: &str) -> bool {
         let id = ElementId::from(SharedString::from(id.to_owned()));
         self.cx.update(|window, _| window.try_find(id).is_some())
+    }
+
+    fn write(&mut self, text: &str) {
+        let input = self.desk.read_with(self.cx, |d, _| d.input().clone());
+        self.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value(text.to_owned(), window, cx)));
+        self.draw();
+    }
+
+    fn written(&mut self) -> String {
+        self.desk.read_with(self.cx, |d, cx| d.input().read(cx).value().to_string())
+    }
+
+    fn typing_goes_to_the_prompt(&mut self) -> bool {
+        let input = self.desk.read_with(self.cx, |d, _| d.input().clone());
+        self.cx.update(|window, cx| input.focus_handle(cx).is_focused(window))
+    }
+
+    /// Lets the approval buttons wake up.
+    fn wait(&mut self) {
+        self.cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        self.draw();
+    }
+
+    /// The one thing that was asked for.
+    fn did(&mut self) -> (Key, &'static str, Value) {
+        let mut all: Vec<_> = std::iter::from_fn(|| self.asks.try_recv().ok()).collect();
+        all.retain(|a| matches!(a, Ask::Do { .. }));
+        assert_eq!(all.len(), 1, "{all:?}");
+        let Some(Ask::Do { key, method, params }) = all.pop() else { unreachable!() };
+        (key, method, params)
+    }
+
+    fn answer(&mut self, key: &Key, result: Result<(), &str>) {
+        self.send(News::Done { key: key.clone(), result: result.map_err(Into::into) });
+    }
+
+    fn list(&mut self, threads: Vec<ThreadSummary>) {
+        self.send(News::Threads(HubSnapshot { seq: 1, threads }));
     }
 
     fn asked(&mut self) -> Vec<String> {
@@ -172,4 +211,228 @@ fn follows_new_text_unless_the_reader_scrolled_up(cx: &mut TestAppContext) {
     let old: Vec<_> = (0..5).map(|n| turn(&format!("old{n}"), "completed")).collect();
     app.send(News::Older { before: "t0".into(), page: Page { turns: old, items: vec![], more: false } });
     assert_eq!(place(&mut app), before);
+}
+
+fn approval(id: &str, detail: &str) -> Approval {
+    serde_json::from_value(
+        json!({ "id": id, "turn_id": "t", "kind": "command", "detail": detail, "reason": null,
+        "status": "open", "decision": null }),
+    )
+    .unwrap()
+}
+
+fn asking(id: &str, provider: Provider, approvals: Vec<Approval>) -> ThreadSummary {
+    let mut t = summary(id, "running", 1);
+    t.thread.provider = provider;
+    t.approvals = approvals;
+    t
+}
+
+#[gpui_kit::test]
+fn a_prompt_leaves_the_box_only_when_the_daemon_has_it(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "completed", 2), summary("b", "completed", 1)]);
+    app.send(opened("a", vec![], vec![], false));
+    app.asked();
+    app.click("send");
+    assert_eq!(app.asked(), [""; 0], "nothing to send");
+
+    app.write(" fix it\n");
+    app.click("send");
+    let (key, method, first) = app.did();
+    assert_eq!((method, &first["prompt"], &first["thread_id"]), ("turn.send", &json!("fix it"), &json!("a")));
+    app.click("send");
+    assert_eq!(app.asked(), [""; 0], "it is on its way");
+    app.answer(&key, Err("lost the connection to the daemon"));
+    assert_eq!(app.written(), " fix it\n");
+    // Once more, as the same turn.
+    app.click("send");
+    let (key, _, again) = app.did();
+    assert_eq!(first, again);
+    app.write("fix it\nand test it");
+    app.answer(&key, Ok(()));
+    assert_eq!(app.written(), "and test it", "what came later stays");
+    app.click("send");
+    let (_, _, other) = app.did();
+    assert_ne!(first["turn_id"], other["turn_id"]);
+
+    // Each thread keeps its own text, also when the answer comes while another is open.
+    app.click("thread-b");
+    assert_eq!(app.written(), "");
+    app.send(opened("b", vec![], vec![], false));
+    app.write("for b");
+    app.answer(&key, Ok(()));
+    app.click("thread-a");
+    assert_eq!(app.written(), "");
+    app.click("thread-b");
+    assert_eq!(app.written(), "for b");
+}
+
+#[gpui_kit::test]
+fn a_prompt_that_arrived_without_an_answer_leaves_the_box(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "completed", 1)]);
+    app.send(opened("a", vec![], vec![], false));
+    app.asked();
+    app.write("fix it");
+    app.click("send");
+    let (key, _, params) = app.did();
+    app.answer(&key, Err("lost the connection to the daemon"));
+    app.send(News::Offline("gone".into()));
+    app.click("send");
+    assert_eq!(app.asked(), [""; 0], "not while there is no daemon");
+    app.list(vec![summary("a", "running", 1)]);
+    app.send(opened("a", vec![turn(params["turn_id"].as_str().unwrap(), "running")], vec![], false));
+    assert_eq!(app.written(), "");
+}
+
+#[gpui_kit::test]
+fn a_click_cannot_answer_an_approval_that_just_moved_there(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let (one, two) = (approval("1", "ls"), approval("2", "rm -rf /"));
+    app.list(vec![asking("a", Provider::Codex, vec![one, two.clone()])]);
+    app.click("open-inbox");
+    app.asked();
+    app.click("allow-1");
+    assert_eq!(app.asked(), [""; 0], "it only just appeared");
+    app.wait();
+    app.click("allow-1");
+    let (key, method, params) = app.did();
+    assert_eq!((method, params), ("approval.answer", json!({ "approval_id": "1", "decision": "accept" })));
+    app.click("deny-1");
+    assert_eq!(app.asked(), [""; 0], "one answer is on its way");
+    app.answer(&key, Ok(()));
+    app.send(News::Thread(asking("a", Provider::Codex, vec![two])));
+    app.click("allow-2");
+    assert_eq!(app.asked(), [""; 0], "the second half of a double click");
+    app.wait();
+    app.click("session-2");
+    assert_eq!(app.did().2["decision"], json!("accept_for_session"));
+
+    app.list(vec![asking("a", Provider::Antigravity, vec![approval("3", "ls")])]);
+    assert!(app.shows("approval-3") && !app.shows("session-3"), "Antigravity only offers once");
+    app.wait();
+    app.send(News::Offline("gone".into()));
+    app.click("deny-3");
+    assert_eq!(app.asked(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn stops_and_repeats_a_turn_once(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "running", 1)]);
+    app.send(opened("a", vec![turn("t", "running")], vec![], false));
+    app.asked();
+    assert!(!app.shows("again-t"));
+    app.click("stop");
+    let (key, method, _) = app.did();
+    assert_eq!(method, "thread.stop");
+    app.answer(&key, Ok(()));
+    app.event(2, Event::Turn { turn: turn("t", "needs_review") });
+    assert!(app.shows("again-t"));
+    app.event(3, Event::Turn { turn: turn("t", "interrupted") });
+    app.click("again-t");
+    let (key, method, first) = app.did();
+    assert_eq!((method, &first["prompt"]), ("turn.send", &json!("t")));
+    app.answer(&key, Ok(()));
+    // Before the new turn shows up.
+    app.click("again-t");
+    assert_eq!(app.did().2, first);
+    app.event(4, Event::Turn { turn: turn("new", "queued") });
+    assert!(!app.shows("again-t"));
+}
+
+/// Fills in the form and presses Start.
+fn start(app: &mut App, folder: &str) -> (Key, &'static str, Value) {
+    app.click("new-thread");
+    let form = app.desk.read_with(app.cx, |d, _| d.form().unwrap().clone());
+    app.cx.update(|window, cx| form.update(cx, |f, cx| f.write("build it", folder, window, cx)));
+    app.draw();
+    app.click("start");
+    app.did()
+}
+
+#[gpui_kit::test]
+fn a_new_thread_opens_and_gets_its_task(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap().to_str().unwrap().to_owned();
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "completed", 1)]);
+    app.send(opened("a", vec![], vec![], false));
+    app.write("a draft for a");
+    app.asked();
+    let (key, method, params) = start(&mut app, &folder);
+    assert_eq!(
+        (method, &params["cwd"], &params["access"]),
+        ("thread.new", &json!(folder), &json!("workspace"))
+    );
+    app.answer(&key, Err("the disk is full"));
+    // Nothing is lost, and with a repository it gets a worktree.
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    app.draw();
+    app.click("start");
+    let (key, method, params) = app.did();
+    assert_eq!((method, &params["thread"]["cwd"]), ("thread.new_in_worktree", &json!(folder)));
+    let id = params["thread"]["id"].as_str().unwrap().to_owned();
+    app.answer(&key, Ok(()));
+    let (_, method, params) = app.did();
+    assert_eq!((method, params["thread_id"].as_str()), ("turn.send", Some(id.as_str())));
+    assert_eq!(params["prompt"], "build it");
+    app.send(News::Thread(summary(&id, "running", 9)));
+    app.send(opened(&id, vec![], vec![], false));
+    app.wait();
+    assert!(app.typing_goes_to_the_prompt());
+    // Neither does an answered approval keep the keyboard.
+    let mut asks = approval("1", "ls");
+    asks.turn_id = "t".into();
+    app.send(News::Event(Envelope { seq: 5, thread_id: id, event: Event::Approval { approval: asks } }));
+    app.wait();
+    app.click("allow-1");
+    assert!(app.typing_goes_to_the_prompt());
+    // A late second answer must not send anything.
+    app.click("thread-a");
+    app.asked();
+    app.answer(&key, Ok(()));
+    assert_eq!(app.asked(), [""; 0]);
+    assert_eq!(app.written(), "a draft for a");
+}
+
+#[gpui_kit::test]
+fn a_new_thread_whose_answer_was_lost_opens_but_sends_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::open(cx);
+    app.list(vec![]);
+    let (key, _, params) = start(&mut app, dir.path().to_str().unwrap());
+    app.answer(&key, Err("lost the connection to the daemon"));
+    app.send(News::Offline("gone".into()));
+    let id = params["id"].as_str().unwrap();
+    app.list(vec![summary(id, "completed", 1)]);
+    assert_eq!(app.asked(), [format!("Open({id:?})")]);
+    assert_eq!(app.written(), "build it");
+    assert!(app.desk.read_with(app.cx, |d, _| d.form().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_first_thread_gets_its_task_although_it_is_listed_before_the_answer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::open(cx);
+    app.list(vec![]);
+    let (key, _, params) = start(&mut app, dir.path().to_str().unwrap());
+    let id = params["id"].as_str().unwrap().to_owned();
+    let new = ThreadSummary { status: None, ..summary(&id, "completed", 1) };
+    app.send(News::Thread(new));
+    assert_eq!(app.asked(), [""; 0]);
+    app.click("cancel");
+    app.wait();
+    app.click(&format!("thread-{id}"));
+    app.send(opened(&id, vec![], vec![], false));
+    app.asked();
+    app.answer(&key, Ok(()));
+    let (_, method, params) = app.did();
+    assert_eq!(
+        (method, &params["prompt"], params["thread_id"].as_str()),
+        ("turn.send", &json!("build it"), Some(&*id))
+    );
+    app.wait();
+    assert!(!app.shows("start"), "the form is gone");
 }

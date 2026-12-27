@@ -42,6 +42,27 @@ pub fn plain(text: &str) -> String {
     out
 }
 
+/// Text the user decides about. Keeps all of it, and shows what would otherwise hide or reorder a part.
+pub fn exact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}');
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if hidden || c.is_control() => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// What is left of a text once the prompt at its start was sent.
+pub fn rest(text: &str, sent: &str) -> String {
+    text.trim_start().strip_prefix(sent).unwrap_or(text).trim_start().to_owned()
+}
+
 /// The last `max` lines, and how many came before.
 pub fn last_lines(text: &str, max: usize) -> (&str, usize) {
     let text = text.trim_end_matches('\n');
@@ -80,6 +101,20 @@ mod tests {
         // Cut off in the middle of a code.
         assert_eq!(plain("x\u{1b}["), "x");
         assert_eq!(plain("x\u{1b}"), "x");
+    }
+
+    #[test]
+    fn nothing_hides_in_what_the_user_allows() {
+        assert_eq!(exact("rm -rf ~\rls"), "rm -rf ~\\u{d}ls");
+        assert_eq!(exact("ls\u{1b}[8m; rm x"), "ls\\u{1b}[8m; rm x");
+        assert_eq!(exact("a\u{202e}b\u{200b}c\nd é"), "a\\u{202e}b\\u{200b}c\nd é");
+    }
+
+    #[test]
+    fn what_was_written_after_sending_stays() {
+        assert_eq!(rest(" fix it \n", "fix it"), "");
+        assert_eq!(rest("fix it\nand that", "fix it"), "and that");
+        assert_eq!(rest("something else", "fix it"), "something else");
     }
 
     #[test]

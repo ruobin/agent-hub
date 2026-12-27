@@ -1,6 +1,7 @@
 # Desktop app
 
-**Status:** `app/` has a window that only reads. Approvals and prompts still go through `hub`. The [mockup](https://claude.ai/artifact/HtwWthAWjnsTf54ZzWs9sD) is private to
+**Status:** `app/` has a window for reading, approvals, prompts and new threads. The daemon is still started with
+`hub daemon`. The [mockup](https://claude.ai/artifact/HtwWthAWjnsTf54ZzWs9sD) is private to
 the owner. Its threads are invented.
 
 A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-desk`. The command line stays.
@@ -25,6 +26,11 @@ A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-de
   its own, and leaves it running.
 - After a lost connection it reads everything again. It never sends a prompt twice: the turn's ID is made
   before sending, as the command line does.
+- What is written stays in its box until the daemon has it. After a lost answer, sending the same text again
+  uses the same ID. It is lost when the app quits.
+- If the answer about a new thread is lost, the thread opens with its task in the box, not sent.
+- **An approval shows all of what it allows,** with hidden and reordering characters written out. Its buttons rest
+  for 0.7 s after the cards change, so a double click cannot answer the next one.
 - A Mac notification tells when a thread needs an approval or ends while the app is in the background.
 - It is a second crate in this repository, `app/`, so the daemon builds without GPUI.
 
@@ -53,7 +59,7 @@ Added for the app, and usable by any client:
 
 1. The daemon additions, with tests. Done 2026-12-27.
 2. A window that only reads: list and conversation. Done 2026-12-27.
-3. Approvals, prompts, stop, retry and new threads.
+3. Approvals, prompts, stop, retry and new threads. Done 2026-12-27.
 4. Notifications, starting the daemon, and an installed app.
 
 **Measured for step 2,** with invented threads (`app/examples/demo_daemon.rs`):

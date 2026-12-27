@@ -23,14 +23,18 @@ fn main() {
             // There is one window, and the agents go on without it.
             KeyBinding::new("cmd-w", Quit, None),
             KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-n", ui::NewThread, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
-        cx.set_menus([Menu::new("agent-hub").items([
-            MenuItem::action("Hide agent-hub", Hide),
-            MenuItem::separator(),
-            MenuItem::action("Quit agent-hub", Quit),
-        ])]);
+        cx.set_menus([
+            Menu::new("agent-hub").items([
+                MenuItem::action("Hide agent-hub", Hide),
+                MenuItem::separator(),
+                MenuItem::action("Quit agent-hub", Quit),
+            ]),
+            Menu::new("File").items([MenuItem::action("New Thread", ui::NewThread)]),
+        ]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

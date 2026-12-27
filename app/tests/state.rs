@@ -97,3 +97,20 @@ fn a_conversation_shows_what_matters() {
     let asks = s.open_approvals();
     assert_eq!((asks.len(), asks[0].0.unwrap().title.as_str()), (1, "c"));
 }
+
+#[test]
+fn folders_are_those_the_threads_were_made_for() {
+    let mut inside = thread("w", Some("completed"), 5, None, false);
+    inside.thread.cwd = "/hub/worktrees/1/shop/api".into();
+    inside.thread.worktree = Some(Worktree {
+        repo: "/code/shop/.git".into(),
+        path: "/hub/worktrees/1/shop".into(),
+        branch: "b".into(),
+    });
+    let mut top = inside.clone();
+    (top.thread.id, top.updated_at) = ("top".into(), 4);
+    top.thread.cwd = "/hub/worktrees/1/shop".into();
+    let s = list(vec![inside, top, thread("x", None, 3, None, false), thread("y", None, 2, None, false)]);
+    assert_eq!(s.folders(9), ["/code/shop/api", "/code/shop", "/w"]);
+    assert_eq!(s.folders(1).len(), 1);
+}
