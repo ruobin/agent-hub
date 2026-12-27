@@ -1,0 +1,43 @@
+[package]
+name = "agent-hub-app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A window for the agent-hub daemon"
+publish = false
+
+# Apart from the daemon, which builds without any of this.
+[workspace]
+
+[lib]
+name = "agent_hub_app"
+
+[[bin]]
+name = "agent-hub"
+path = "src/main.rs"
+
+[features]
+# Lets a script click in the real window and take pictures of it, in debug builds only.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+agent-hub = { path = ".." }
+anyhow = "1"
+gpui-kit = "1.1"
+serde_json = "1"
+tokio = { version = "1.55", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.55", features = ["macros", "rt-multi-thread"] }
+gpui-kit = { version = "1.1", features = ["test-support"] }
+tempfile = "3"
+
+# Unoptimised text layout makes the window feel slow. Only the first build pays for this.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev.build-override]
+opt-level = 0
+
+[profile.release]
+lto = "thin"
+strip = true

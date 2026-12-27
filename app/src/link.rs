@@ -1,0 +1,153 @@
+//! The connection to the daemon. It runs on a thread of its own, because GPUI and the client use
+//! different async runtimes. One connection follows the list, and one the open thread.
+
+use agent_hub::client::Client;
+use agent_hub::model::*;
+use anyhow::{Result, bail};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const RETRY: Duration = Duration::from_secs(1);
+/// How much of a command's output to show at first.
+const OUTPUT_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug)]
+pub enum Ask {
+    /// Follow this thread, instead of the one before.
+    Open(String),
+    Older {
+        thread_id: String,
+        before: String,
+    },
+    Output {
+        item_id: String,
+    },
+}
+
+#[derive(Debug)]
+pub enum News {
+    Threads(HubSnapshot),
+    Thread(ThreadSummary),
+    Offline(String),
+    Opened(Snapshot),
+    Event(Envelope),
+    Older { before: String, page: Page },
+    NoOlder,
+    Output { item_id: String, end: OutputEnd },
+    NoOutput { item_id: String, why: String },
+}
+
+pub struct Link {
+    pub news: mpsc::Receiver<News>,
+    /// Dropping it ends the connection.
+    pub asks: mpsc::UnboundedSender<Ask>,
+}
+
+/// Connects to the daemon that uses `home`, and again whenever the connection is lost.
+pub fn start(home: PathBuf) -> Link {
+    // If the window falls behind, reading stops, and the daemon says so instead of using memory.
+    let (tx, news) = mpsc::channel(1024);
+    let (asks, rx) = mpsc::unbounded_channel();
+    let run = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        runtime.expect("the system can start a runtime").block_on(run(home, tx, rx));
+    };
+    std::thread::Builder::new().name("daemon".into()).spawn(run).expect("the system can start a thread");
+    Link { news, asks }
+}
+
+async fn run(home: PathBuf, news: mpsc::Sender<News>, mut asks: mpsc::UnboundedReceiver<Ask>) {
+    let (list_home, list_news) = (home.clone(), news.clone());
+    tokio::spawn(async move {
+        loop {
+            let Err(e) = list(&list_home, &list_news).await;
+            if list_news.send(News::Offline(format!("{e:#}"))).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(RETRY).await;
+        }
+    });
+    let mut open: Option<(tokio::task::JoinHandle<()>, mpsc::UnboundedSender<Ask>)> = None;
+    while let Some(ask) = asks.recv().await {
+        match ask {
+            Ask::Open(id) => {
+                if let Some((task, _)) = open.take() {
+                    task.abort();
+                }
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let (home, news) = (home.clone(), news.clone());
+                let task = tokio::spawn(async move {
+                    // The list already says why there is no connection.
+                    while thread(&home, &id, &news, &mut rx).await.is_err() && !news.is_closed() {
+                        tokio::time::sleep(RETRY).await;
+                    }
+                });
+                open = Some((task, tx));
+            }
+            ask => {
+                if let Some((_, tx)) = &open {
+                    let _ = tx.send(ask);
+                }
+            }
+        }
+    }
+}
+
+async fn list(home: &Path, news: &mpsc::Sender<News>) -> Result<std::convert::Infallible> {
+    let mut client = Client::connect(home).await?;
+    news.send(News::Threads(client.call("hub.watch", serde_json::json!({})).await?)).await?;
+    loop {
+        match client.event().await?.event {
+            Event::Thread { summary } => news.send(News::Thread(summary)).await?,
+            Event::Lagged => bail!("fell behind the daemon"),
+            _ => {}
+        }
+    }
+}
+
+/// Follows one thread. Returns only if another is opened, or with why it cannot go on.
+async fn thread(
+    home: &Path,
+    id: &str,
+    news: &mpsc::Sender<News>,
+    asks: &mut mpsc::UnboundedReceiver<Ask>,
+) -> Result<()> {
+    let mut client = Client::connect(home).await?;
+    // Meant for the connection before.
+    while asks.try_recv().is_ok() {}
+    news.send(News::Opened(client.call("thread.watch", serde_json::json!({ "thread_id": id })).await?))
+        .await?;
+    loop {
+        tokio::select! {
+            e = client.event() => {
+                let e = e?;
+                if matches!(e.event, Event::Lagged) {
+                    bail!("fell behind the daemon");
+                }
+                news.send(News::Event(e)).await?;
+            }
+            ask = asks.recv() => {
+                let answer = match ask {
+                    None => return Ok(()),
+                    Some(Ask::Open(_)) => unreachable!("handled by the caller"),
+                    Some(Ask::Older { thread_id, before }) => {
+                        let p = serde_json::json!({ "thread_id": thread_id, "before": before });
+                        match client.call("thread.history", p).await {
+                            Ok(page) => News::Older { before, page },
+                            Err(_) => News::NoOlder,
+                        }
+                    }
+                    Some(Ask::Output { item_id }) => {
+                        let p = serde_json::json!({ "item_id": item_id, "bytes": OUTPUT_BYTES });
+                        match client.call("item.output", p).await {
+                            Ok(end) => News::Output { item_id, end },
+                            Err(e) => News::NoOutput { item_id, why: format!("{e:#}") },
+                        }
+                    }
+                };
+                news.send(answer).await?;
+            }
+        }
+    }
+}

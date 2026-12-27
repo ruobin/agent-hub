@@ -1,0 +1,98 @@
+//! Turns what agents and commands print into something to show.
+
+/// Removes terminal control codes, and keeps only what a line showed last.
+pub fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut line = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // Titles and links, which end with a bell or with an escape and a backslash.
+                Some(']' | 'P' | '_' | '^') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')') => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            // Progress bars go back to the start of the line and write over it.
+            '\r' if chars.peek().is_some_and(|c| !matches!(c, '\n' | '\r')) => out.truncate(line),
+            '\n' => {
+                out.push('\n');
+                line = out.len();
+            }
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The last `max` lines, and how many came before.
+pub fn last_lines(text: &str, max: usize) -> (&str, usize) {
+    let text = text.trim_end_matches('\n');
+    let count = text.lines().count();
+    if count <= max {
+        return (text, 0);
+    }
+    let cut = text.match_indices('\n').nth(count - max - 1).map_or(0, |(i, _)| i + 1);
+    (&text[cut..], count - max)
+}
+
+/// Added and removed lines of a diff.
+pub fn changes(diff: &str) -> (usize, usize) {
+    let count = |sign: char, header: &str| {
+        diff.lines().filter(|l| l.starts_with(sign) && !l.starts_with(header)).count()
+    };
+    (count('+', "+++ "), count('-', "--- "))
+}
+
+/// A path as seen from the thread's folder.
+pub fn short_path(path: &str, cwd: &str) -> String {
+    let short = |p: &str| p.strip_prefix(cwd).and_then(|p| p.strip_prefix('/')).unwrap_or(p).to_owned();
+    path.split(", ").map(short).collect::<Vec<_>>().join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_codes_go_and_text_stays() {
+        assert_eq!(plain("\u{1b}[1;32mok\u{1b}[0m é\r\n\u{1b}]0;title\u{7}next"), "ok é\nnext");
+        assert_eq!(plain("a\n10%\r50%\r100%\nb"), "a\n100%\nb");
+        assert_eq!(plain("\u{1b}]8;;https://x\u{1b}\\link\u{1b}]8;;\u{1b}\\"), "link");
+        assert_eq!(plain("a\tb\u{8}\u{0}"), "a    b");
+        // Cut off in the middle of a code.
+        assert_eq!(plain("x\u{1b}["), "x");
+        assert_eq!(plain("x\u{1b}"), "x");
+    }
+
+    #[test]
+    fn the_last_lines() {
+        assert_eq!(last_lines("a\nb\nc\n", 2), ("b\nc", 1));
+        assert_eq!(last_lines("a\nb", 2), ("a\nb", 0));
+        assert_eq!(last_lines("", 2), ("", 0));
+    }
+
+    #[test]
+    fn changed_lines_and_paths() {
+        assert_eq!(changes("--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-a\n+b\n+c\n d"), (2, 1));
+        assert_eq!(short_path("/w/src/a.rs, /other/b", "/w"), "src/a.rs, /other/b");
+        assert_eq!(short_path("/work/a", "/w"), "/work/a");
+    }
+}

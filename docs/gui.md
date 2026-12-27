@@ -1,6 +1,6 @@
 # Desktop app
 
-**Status:** the daemon is ready for it. The app itself is not built. The [mockup](https://claude.ai/artifact/HtwWthAWjnsTf54ZzWs9sD) is private to
+**Status:** `app/` has a window that only reads. Approvals and prompts still go through `hub`. The [mockup](https://claude.ai/artifact/HtwWthAWjnsTf54ZzWs9sD) is private to
 the owner. Its threads are invented.
 
 A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-desk`. The command line stays.
@@ -52,12 +52,17 @@ Added for the app, and usable by any client:
 ## Order
 
 1. The daemon additions, with tests. Done 2026-12-27.
-2. A window that only reads: list and conversation.
+2. A window that only reads: list and conversation. Done 2026-12-27.
 3. Approvals, prompts, stop, retry and new threads.
 4. Notifications, starting the daemon, and an installed app.
 
-**Measured before calling it done:** memory with 10 threads, smooth scrolling in a 5,000-item thread, and no
-lost or doubled text when the daemon is killed while text arrives.
+**Measured for step 2,** with invented threads (`app/examples/demo_daemon.rs`):
+
+- **Text:** none lost or doubled when the daemon died three times while text arrived. A test repeats this.
+- **Memory:** 106 MB with 8 threads listed and one open. 153 MB with 5,000 items loaded, in a debug build.
+- **Scrolling through 5,000 items:** 4 to 6 ms a step at the median, 10 to 19 ms at the 95th percentile, 65 ms at
+  worst, in a debug build. A release build was not timed.
+- Rows that were never on screen have no known height, so the scroll bar is only a guess until then.
 
 ## Not in the first version
 

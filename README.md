@@ -2,7 +2,7 @@
 
 A small local daemon, written in Rust, that runs coding agents from different
 providers side by side and survives crashes. It runs Codex, Claude and Antigravity.
-A desktop app comes next.
+A Mac window shows what they do.
 
 It borrows ideas from [T3 Code](https://github.com/pingdotgg/t3code) but is a new
 program, not a port. It is not affiliated with T3 Tools.
@@ -30,6 +30,12 @@ hub stop 3f2a                           # also drops waiting prompts
 hub retry 3f2a                          # send the last prompt again, if it did not complete
 hub list                                # --archived for the hidden ones
 hub archive 3f2a                        # hide a finished thread; --undo shows it again
+```
+
+The window is a separate program. It only shows threads so far: answer and send in the terminal.
+
+```bash
+cd app && cargo run --release           # the first build takes several minutes
 ```
 
 By default Codex can write only in the thread's folder, and asks before going further. **Claude and
@@ -62,6 +68,6 @@ a few small prompts.
 | [docs/antigravity.md](docs/antigravity.md) | How the ACP adapter drives `agy`, and what your settings change |
 | [docs/worktrees.md](docs/worktrees.md) | Giving each thread its own copy of a repository |
 | [docs/delegation.md](docs/delegation.md) | Letting an agent give work to another |
-| [docs/gui.md](docs/gui.md) | The planned desktop app, and what the daemon offers it |
+| [docs/gui.md](docs/gui.md) | The desktop app, and what the daemon offers it |
 | [docs/plan.md](docs/plan.md) | Build order, experiment results, and the go/no-go test |
 | `experiments/` | The scripts behind those results |
