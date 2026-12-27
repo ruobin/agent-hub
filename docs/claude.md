@@ -26,7 +26,8 @@ hub new --provider claude [--model haiku] [--read-only | --full-access]
   by itself when such work ends, which would break "one prompt, one turn". Claude runs the command
   normally instead.
 - **`AskUserQuestion` is off,** because we have no form for it yet. Claude asks in plain text.
-- **Subagents' own messages are not shown.** Their approvals are, and each subagent is one line, with its end.
+- **Subagents' own messages are not shown.** Their approvals are, and each subagent is one line, with its end. Those
+  that a subagent starts are only on the [map](gui.md#the-map); `parent_tool_use_id` tells whose they are.
 - **Processes are noted often,** because Claude announces a command some time before starting it: after
   0.3 seconds, then every second for 10 seconds, then every 10 seconds. This starts afresh with every tool
   call and approval. Codex now gets the same.
@@ -102,6 +103,18 @@ A resumed session did not continue the interrupted turn by itself.
 
 If only the daemon dies, Claude carries on alone until the turn ends. After a restart we either find a
 completed turn to import or stop what is still running.
+
+## Importing sessions
+
+We read the same transcripts, also those of the terminal and the Claude app.
+
+- **What is a prompt.** Many lines of type `user` are not: tool results, notes from Claude Code, summaries, and what a
+  finished background task reports. Slash commands and `!` commands count as prompts.
+- **Scripted sessions** have an `entrypoint` that starts with `sdk`. That includes threads made by agent-hub.
+- **Titles** come from `custom-title` or `ai-title` lines, or else the first prompt.
+- **The folder** is the first `cwd` in the file, since Claude looks for a session by where it began.
+- **Nested subagents** are not in the transcript, but in `<session>/subagents/*.meta.json`.
+- 455 files (1.1 GB) were listed in about 1.3 s, and the largest (120 MB) was imported in 0.3 s.
 
 ## Not tested
 

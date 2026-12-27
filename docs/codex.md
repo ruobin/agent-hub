@@ -22,6 +22,8 @@ If a later version drops it, Stop falls back to ending the process.
 | Stop | `turn/interrupt` | `turn/completed` |
 | Stop its commands | `thread/backgroundTerminals/clean` | Response |
 | Recovery | `thread/read` with `includeTurns` | Response |
+| List sessions to import | `thread/list` | Response, 100 at a time |
+| Import one | `thread/read` without turns, then `thread/turns/list` | Response, 20 turns at a time |
 
 While a turn runs, we handle:
 
@@ -45,6 +47,15 @@ Codex also sends requests, and it waits until they are answered.
 
 Replying to unknown requests is essential. Ignoring one would leave the turn hanging.
 Unknown notifications are different: we count and skip them.
+
+## Importing sessions
+
+Listing 571 sessions took about 3 seconds, and reading a short one about half a second. Reading does not load or change it.
+
+- Nearly all sessions say they came from `vscode`, so we cannot hide those that a program started.
+- **A session goes on with the model it had.** If your account no longer has that model, the next turn fails. Import
+  it again with `--model`, or fill in the model in the window. Checked with a real session.
+- A turn that Codex started by itself has no prompt. What it did joins the turn before.
 
 ## Types
 

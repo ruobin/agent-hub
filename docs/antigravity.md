@@ -42,6 +42,15 @@ that no longer exists.
   killed, its commands go on, and we stop them.
 - A prompt reaches the history between 0.3 and 0.8 seconds after it is sent, before any tool runs.
 
+## Importing sessions
+
+- **One folder at a time.** `session/list` without a folder gave no answer within 40 seconds, with about 9,000
+  conversations. With a folder it took about 5.
+- `session/load` replays a session without times or how its turns ended. So every turn gets the session's last time, and
+  counts as completed.
+- **Not twice.** Its turns have no IDs, so we cannot tell which are new.
+- **Not read-only.** Those threads have a history of their own, without your sessions.
+
 ## Other findings
 
 - Closing a session leaves its MCP server running. That is why threads do not share a process.

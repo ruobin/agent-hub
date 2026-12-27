@@ -7,14 +7,21 @@ A Mac window shows what they do.
 It borrows ideas from [T3 Code](https://github.com/pingdotgg/t3code) but is a new
 program, not a port. It is not affiliated with T3 Tools.
 
-**Status:** you can run several Codex, Claude and Antigravity threads from the command line, with approvals, stop and
-resume. If the daemon or an agent crashes, each turn is settled by checking the agent's own history.
+- **Many agents at once,** each in its own thread, with approvals, stop and resume.
+- **Crash recovery:** if the daemon or an agent dies, each turn is settled by checking the agent's own history.
+  No prompt is lost or repeated silently.
+- **Delegation:** an agent can give work to another, also from another provider.
+- **A map** of which agents started which, live.
+- **Import** of sessions that you had with an agent elsewhere.
+
+**Status:** version 0.1, made and tested on one Mac. The agents' protocols can change with any update.
 
 ## Use it
 
-Needs macOS, Rust, and a signed-in `codex`, `claude` or `agy`.
+Needs macOS, Rust (1.100 or later for the window), and a signed-in `codex`, `claude` or `agy`.
 
 ```bash
+git clone https://github.com/ruobin/agent-hub && cd agent-hub
 cargo build --release
 alias hub="$PWD/target/release/hub"
 
@@ -37,8 +44,8 @@ hub archive 3f2a                        # hide a finished thread; --undo shows i
 
 `hub quit` stops the daemon and its agents.
 
-**The window** is a separate program. It shows threads, answers approvals, sends and stops prompts, and starts new
-threads. It starts the daemon if none is running, and notifies you when a thread needs you or ends.
+**The window** is a separate program. It shows threads, answers approvals, sends and stops prompts, starts new
+threads, imports old sessions and draws the map. It starts the daemon if none is running, and notifies you when a thread needs you or ends.
 
 ```bash
 app/install.command                     # puts "Agent Hub" in Applications; the first build takes several minutes

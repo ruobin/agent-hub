@@ -1,29 +1,28 @@
 # Desktop app
 
-**Status:** the first version is built. `app/install.command` makes the Mac app. The [mockup](https://claude.ai/artifact/HtwWthAWjnsTf54ZzWs9sD) is private to
-the owner. Its threads are invented.
+**Status:** built. `app/install.command` makes the Mac app.
 
-A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-desk`. The command line stays.
+A native Mac window for the daemon, in Rust with GPUI Kit. The command line stays.
 
 ## What it shows
 
 - **Thread list,** in three groups: Needs you, Working, Finished. A delegated thread sits under the one that
   asked for it.
 - **How many agents a thread started,** and how many of them work, in the list and above the conversation. It counts
-  threads it delegated to, unless they are archived, and the provider's own subagents. What those start counts too, but only Claude tells.
+  threads it delegated to, unless they are archived, and the provider's own subagents. What those start counts too,
+  but only Claude tells.
 - **Conversation,** live. Commands and file changes are one line each, and open on a click.
 - **Approvals,** all in one place, and also above the prompt box of the thread they belong to. A parent thread
   shows its children's too. There is no "allow all" button.
 - **New thread,** with agent, model, folder, access, worktree and delegation. Full access carries a warning.
 - **Turns with an unknown end** say so, and offer to send the prompt again. The app never does that by itself.
-
-"Allow for this session" is missing for Antigravity, which only offers "once".
-
 - **Import:** makes threads of sessions from Claude, Codex or Antigravity. See below.
 - **Map:** a button in the header of any thread that started agents, or was started by one. It shows the whole
   tree: delegated threads of every provider, and their providers' own subagents, with state and time. It
   changes as they work, and a click opens the thread. If several prompts started agents, each prompt gets a
   node. `hub map <thread>` prints the same.
+
+"Allow for this session" is missing for Antigravity, which only offers "once".
 
 ## Import
 
@@ -75,7 +74,7 @@ A dialog moves the focus to its first button a moment after it opens, so set the
 
 | Provider | What it reports |
 |---|---|
-| Claude | Start and end |
+| Claude | Start and end, also of subagents that a subagent starts |
 | Antigravity | Only the start, so they never count as working |
 | Codex | Not seen: it ran the commands itself when asked for subagents. The code follows its schema, and counts starts only |
 
@@ -88,6 +87,9 @@ Added for the app, and usable by any client:
 | `hub.watch` | All threads that are not archived, then each one again whenever it changes: title, state, open approvals, times. New and archived threads come this way too |
 | `thread.watch` | As before: a thread's latest turns, then every change. `more` says whether there are older turns |
 | `thread.history` | The turns before a given one |
+| `thread.graph` | The map: every thread and subagent in the tree that a thread is part of |
+| `session.list` | A provider's own sessions, the last used first: 200 at most, and how many more there are |
+| `session.import` | Makes a thread of one, or adds the turns it does not have |
 | `item.output` | The end of what a command printed, in order, also while it runs |
 | `hub.stop` | Ends the daemon and its agents, like Ctrl-C. `hub quit` uses it |
 | `thread.archive` | Hides a finished thread and those it delegated to, or shows them again. A new prompt also brings it back |
@@ -107,6 +109,7 @@ Added for the app, and usable by any client:
 2. A window that only reads: list and conversation. Done 2026-12-27.
 3. Approvals, prompts, stop, retry and new threads. Done 2026-12-27.
 4. Notifications, starting the daemon, and an installed app. Done 2026-12-27.
+5. The number of agents, importing sessions, and the map. Done 2026-12-27.
 
 **Installing:** the app holds both programs, `agent-hub` and `hub`. Its signature is only good for this Mac and changes
 with each build, so macOS may ask again for access to folders after an update.

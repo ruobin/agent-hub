@@ -1,6 +1,7 @@
 # Plan
 
-Steps 1 and 2 are done. Next we measure and decide whether to go on.
+Everything below is done, except other ACP agents. The comparison with T3 Code missed one target, and the owner
+chose to go on.
 
 ## Experiments
 
@@ -153,4 +154,5 @@ streaming. SQLite writes whole 4 KB pages, so slow text cannot get near 5 withou
    and fx, need their own flags and checks. We use a few messages, so no protocol crate.
 5. **Delegation (done 2026-12-27).** See [delegation.md](delegation.md).
 6. **Git worktrees (done 2026-12-27).** See [worktrees.md](worktrees.md).
-7. **Desktop app.** The daemon's part was done on 2026-12-27. See [gui.md](gui.md).
+7. **Desktop app (done 2026-12-27).** See [gui.md](gui.md).
+8. **Importing sessions, and the map (done 2026-12-27).** See [gui.md](gui.md#import).

@@ -8,9 +8,10 @@ or silently repeat work after a crash.
 **In the first version:** Codex threads, streaming output, approvals, stop, resume,
 crash recovery, and a command-line client.
 
-**Added since:** Claude, Antigravity through ACP, Git worktrees and delegation.
+**Added since:** Claude, Antigravity through ACP, Git worktrees, delegation, [a Mac window](gui.md), and importing
+sessions.
 
-**Later:** a GPUI app, other ACP agents.
+**Later:** other ACP agents.
 
 **Not planned:** mobile apps, a relay for remote access, pull request tools, a browser
 UI, Windows. Leaving these out is what keeps the project small.
@@ -35,7 +36,7 @@ Only the first row is mainly about the language. The rest are design choices.
 ## Shape
 
 ```
-hub (CLI) ──WebSocket, 127.0.0.1──> hub daemon
+hub (CLI), window ──WebSocket, 127.0.0.1──> hub daemon
                                      ├─ API: commands in, events out
                                      ├─ thread actor (one per active thread)
                                      ├─ store: one SQLite writer thread
@@ -46,7 +47,7 @@ hub (CLI) ──WebSocket, 127.0.0.1──> hub daemon
 ```
 
 One crate and one binary, `hub`. `hub daemon` runs the server; the other subcommands
-are clients.
+are clients. The window is a crate of its own, in `app/`.
 
 - **Thread actor.** The only task that changes a thread. It handles commands and agent
   events one at a time, so a thread needs no locks.
@@ -74,8 +75,8 @@ The core sends an adapter commands (start a turn, interrupt, answer, shut down) 
 
 An adapter must also answer one question after a restart: "did you receive this prompt?" Recovery depends on it. See [recovery.md](recovery.md).
 
-Claude and Antigravity fitted this without changing the commands or events. A new adapter needs `spawn` and `find_prompt`, and
-`src/child.rs` runs its process and keeps track of what that starts.
+Claude and Antigravity fitted this without changing the commands or events. A new adapter needs `spawn` and `find_prompt`, plus
+`sessions` and `session` to import from it (`src/sessions.rs`). `src/child.rs` runs its process and keeps track of what that starts.
 
 ## Storage
 
@@ -83,9 +84,9 @@ Everything lives in `~/.agent-hub`, readable only by the owner. SQLite runs in W
 
 | Table | Holds |
 |---|---|
-| `thread` | Folder, model, access, native thread ID |
+| `thread` | Folder, model, access, native thread ID, the turn that delegated it |
 | `turn` | Prompt, status, native turn ID |
-| `item` | Type, status, final text, name of its output file |
+| `item` | Type, status, final text, name of its output file, times, the subagent that started it |
 | `item_chunk` | Streaming text not yet folded into its item |
 | `approval` | The question, its status, the answer |
 | `agent_process` | PID and start time of the agent process and what it started |
