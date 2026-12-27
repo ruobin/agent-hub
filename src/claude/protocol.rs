@@ -2,7 +2,8 @@
 
 use crate::agent::AgentItem;
 use crate::delegation::{McpServer, SERVER_NAME, TOOLS};
-use crate::model::{Access, Decision, ItemKind, ItemStatus, Thread, TurnStatus};
+use crate::model::{Access, Decision, ItemKind, ItemStatus, ModelInfo, Thread, TurnStatus};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 /// Claude puts this in the tool's result, so a refusal can be told from a failure later.
@@ -59,6 +60,34 @@ pub fn is_ours(request: &Value) -> bool {
 
 pub fn control(id: &str, request: Value) -> Value {
     json!({ "type": "control_request", "request_id": id, "request": request })
+}
+
+/// The answer to `initialize` lists them.
+pub fn models(v: &Value) -> Result<Vec<ModelInfo>> {
+    let all = v["models"].as_array().context("Claude sent no list of models")?;
+    let one = |m: &Value| {
+        let id = m["value"].as_str()?.to_owned();
+        let efforts = m["supportedEffortLevels"].as_array().into_iter().flatten();
+        Some(ModelInfo {
+            name: m["displayName"].as_str().unwrap_or(&id).to_owned(),
+            about: m["description"].as_str().map(str::to_owned),
+            efforts: efforts.filter_map(|e| Some(e.as_str()?.to_owned())).collect(),
+            older: m["overflow"] == true,
+            same_as: m["resolvedModel"].as_str().filter(|r| *r != id).map(str::to_owned),
+            id,
+        })
+    };
+    // One of the others under another name.
+    Ok(all.iter().filter(|m| m["value"] != "default").filter_map(one).collect())
+}
+
+pub fn set_model(model: Option<&str>) -> Value {
+    json!({ "subtype": "set_model", "model": model.unwrap_or("default") })
+}
+
+/// For this Claude only. The user's settings stay as they are.
+pub fn set_effort(effort: Option<&str>) -> Value {
+    json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": effort } })
 }
 
 pub fn prompt(session: &str, message_id: &str, text: &str) -> Value {

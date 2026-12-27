@@ -4,7 +4,7 @@ use super::AcpConfig;
 use super::connection::Connection;
 use super::history::NO_SESSION;
 use super::protocol::{self, Texts};
-use crate::agent::{AgentCommand, AgentEvent, AgentHandle};
+use crate::agent::{AgentCommand, AgentEvent, AgentHandle, Choice};
 use crate::child::{LAST_LINES, Schedule};
 use crate::delegation::McpServer;
 use crate::model::{Decision, ItemKind, ItemStatus, Thread, TurnStatus};
@@ -32,6 +32,8 @@ struct Turn {
 struct Session {
     connection: Connection,
     id: String,
+    /// What the agent works with.
+    choice: Choice,
     stop_timeout: Duration,
     /// The user allowed our tools by letting the thread delegate.
     delegates: bool,
@@ -63,6 +65,7 @@ pub fn spawn(
                         let mut session = Session {
                             connection,
                             id,
+                            choice: Choice::of(&thread),
                             stop_timeout: config.stop_timeout,
                             delegates: mcp.is_some(),
                             events: events_tx.clone(),
@@ -128,7 +131,13 @@ async fn start(
     if let Some(mode) = protocol::mode(thread.access) {
         c.must("session/set_mode", json!({ "sessionId": id, "modeId": mode })).await?;
     }
-    if let Some(model) = &thread.model {
+    choose(c, &id, &Choice::of(thread)).await?;
+    Ok(id)
+}
+
+/// Sets the model and effort. Without one, what the session has stays.
+async fn choose(c: &mut Connection, id: &str, choice: &Choice) -> Result<()> {
+    if let Some(model) = &choice.model {
         // Either one name for the model and its effort, as `agy models` lists them, or the model's alone.
         let named = json!({ "sessionId": id, "modelId": model });
         if c.ask("session/set_model", named, |_| {}).await?.is_err() {
@@ -138,13 +147,13 @@ async fn start(
             }
         }
     }
-    if let Some(effort) = &thread.effort {
+    if let Some(effort) = &choice.effort {
         let option = json!({ "sessionId": id, "configId": "thought_level", "value": effort });
         if let Err(e) = c.ask("session/set_config_option", option, |_| {}).await? {
             bail!("Antigravity does not take effort {effort} for this model: {}", protocol::why(&e));
         }
     }
-    Ok(id)
+    Ok(())
 }
 
 impl Session {
@@ -186,7 +195,17 @@ impl Session {
 
     async fn on_command(&mut self, command: AgentCommand) -> Result<()> {
         match command {
-            AgentCommand::StartTurn { message_id, text } => {
+            AgentCommand::StartTurn { message_id, text, choice } => {
+                if choice != self.choice {
+                    if let Err(e) = choose(&mut self.connection, &self.id, &choice).await {
+                        // Half of it may have worked, so the next prompt sets both again.
+                        self.choice = Choice { model: Some(String::new()), effort: None };
+                        let (status, error) = (TurnStatus::Failed, Some(format!("{e:#}")));
+                        self.emit(AgentEvent::TurnEnded { status, error, next: None }).await;
+                        return Ok(());
+                    }
+                    self.choice = choice;
+                }
                 let params = protocol::prompt(&self.id, &message_id, &text);
                 let request = self.connection.send("session/prompt", params).await?;
                 self.turn = Some(Turn {

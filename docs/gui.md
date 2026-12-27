@@ -18,6 +18,7 @@ A native Mac window for the daemon, in Rust with GPUI Kit. The command line stay
 - **Approvals,** all in one place, and also above the prompt box of the thread they belong to. A parent thread
   shows its children's too. There is no "allow all" button.
 - **New thread,** with agent, model, folder, access, worktree and delegation. Full access carries a warning.
+- **Model and effort,** below the prompt box and in the form for a new thread. See below.
 - **While an agent works,** the prompt box offers three ways: **Send now** (also Return) brings the prompt into the
   running work, **Queue** sends it afterwards, and **Run alongside** gives it to a copy. See below.
 - **Turns with an unknown end** say so, and offer to send the prompt again. The app never does that by itself.
@@ -82,6 +83,23 @@ the kind `prompt`, and then given to the agent.
 
 `experiments/g1_send_now.py` and `g2_fork.py` show what the three agents do.
 
+## Model and effort
+
+The menus show what the agent itself offers to your account. The daemon asks it once and keeps the answer for 30 minutes.
+
+| | Where the list comes from | How a conversation changes |
+|---|---|---|
+| Claude | The answer to `initialize` | `set_model`, and `apply_flag_settings` for the effort |
+| Codex | `model/list` | `model` and `effort` in `turn/start` |
+| Antigravity | `agy models` | `session/set_model`, or the options `model` and `thought_level` |
+
+- **It counts from the next prompt on,** also for prompts that wait. A turn that runs keeps its model.
+- **The agent and its background work stay.** Nothing starts again, and the new model knows the conversation.
+- **A model that the agent refuses fails the prompt,** before any other model can answer it.
+- **Your settings stay as they are.** The choice is saved with the thread only.
+- **If the new model has no such effort,** the window chooses its highest.
+- The first prompt after a change can cost more, since the new model reads the whole conversation again.
+
 ## Plan usage
 
 `usage.get`, or `hub usage`. We ask each agent's own program, which needs no prompt. We never read a login.
@@ -141,6 +159,8 @@ Added for the app, and usable by any client:
 | `thread.history` | The turns before a given one |
 | `thread.graph` | The map: every thread and subagent in the tree that a thread is part of |
 | `thread.fork` | Copies a thread and sends the copy a prompt. The same IDs again change nothing |
+| `model.list` | The models that a provider offers, with their efforts |
+| `thread.set_model` | Sets a thread's model and effort, from its next prompt on |
 | `usage.get` | How much of each plan's limits is used. `fresh` looks again unless the answer is under 20 seconds old |
 | `session.list` | A provider's own sessions, the last used first: 200 at most, and how many more there are |
 | `session.import` | Makes a thread of one, or adds the turns it does not have |

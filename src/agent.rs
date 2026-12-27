@@ -1,13 +1,28 @@
 //! What the core and a provider's adapter say to each other.
 
-use crate::model::{Decision, ItemKind, ItemStatus, TurnStatus};
+use crate::model::{Decision, ItemKind, ItemStatus, Thread, TurnStatus};
 use tokio::sync::mpsc;
+
+/// The model and effort that a thread is set to. `None` is the agent's own default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Choice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl Choice {
+    pub fn of(thread: &Thread) -> Self {
+        Self { model: thread.model.clone(), effort: thread.effort.clone() }
+    }
+}
 
 #[derive(Debug)]
 pub enum AgentCommand {
     StartTurn {
         message_id: String,
         text: String,
+        /// They can differ from those the agent works with so far.
+        choice: Choice,
     },
     /// Bring this into the turn that runs. There is at most one at a time until `Joined` or the end of the turn.
     Add {

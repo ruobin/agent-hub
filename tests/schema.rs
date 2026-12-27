@@ -1,5 +1,6 @@
 //! Checks what we send to Codex against its published schema.
 
+use agent_hub::agent::Choice;
 use agent_hub::codex::protocol::*;
 use agent_hub::delegation::McpServer;
 use agent_hub::model::{Access, Decision, Origin, Provider, Thread};
@@ -35,7 +36,10 @@ fn allows(file: &str, word: &str) -> bool {
 #[test]
 fn requests_match_the_schema() {
     check("InitializeParams", &initialize());
-    check("TurnStartParams", &start_turn("t", "m", "hi", Some("low")));
+    check(
+        "TurnStartParams",
+        &start_turn("t", "m", "hi", &Choice { model: None, effort: Some("low".into()) }),
+    );
     check("ThreadTurnsListParams", &newest_turn("t"));
     check("ThreadReadParams", &read_thread("t"));
     check("ThreadUnsubscribeParams", &unsubscribe("t"));

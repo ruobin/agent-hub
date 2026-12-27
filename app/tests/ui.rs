@@ -95,7 +95,7 @@ impl<'a> App<'a> {
     }
 
     fn asked(&mut self) -> Vec<String> {
-        self.asked_all().into_iter().filter(|a| !a.starts_with("Usage")).collect()
+        self.asked_all().into_iter().filter(|a| !a.starts_with("Usage") && !a.starts_with("Models")).collect()
     }
 
     /// Also what the window asks for by itself from time to time.
@@ -745,4 +745,72 @@ fn plans_are_asked_for_every_minute(cx: &mut TestAppContext) {
     app.cx.executor().advance_clock(std::time::Duration::from_secs(10));
     app.draw();
     assert_eq!(app.asked_all(), ["Usage(false)"]);
+}
+
+fn models(provider: Provider) -> News {
+    let model = |id: &str, name: &str, efforts: &[&str]| json!({ "id": id, "name": name, "about": null, "efforts": efforts, "older": id == "old", "same_as": null });
+    let all = json!([
+        model("big", "Big 2", &["low", "high"]),
+        model("small", "Small 2", &["low"]),
+        model("old", "Big 1", &[])
+    ]);
+    News::Models { provider, result: Ok(serde_json::from_value(all).unwrap()) }
+}
+
+#[gpui_kit::test]
+fn the_model_changes_in_a_conversation(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "running", 1)]);
+    app.click("thread-a");
+    let mut snapshot = opened("a", vec![turn("t", "running")], vec![], false);
+    if let News::Opened(s) = &mut snapshot {
+        s.thread.model = Some("big".into());
+        s.thread.effort = Some("high".into());
+    }
+    app.send(snapshot);
+    assert!(app.asked_all().contains(&"Models(Codex)".into()));
+    assert!(!app.shows("effort"), "nobody knows its efforts yet");
+    app.send(models(Provider::Codex));
+    assert!(app.shows("effort"));
+    app.click("model");
+    app.cx.simulate_keystrokes("down down enter");
+    app.draw();
+    let (key, method, p) = app.did();
+    // It has no high effort.
+    assert_eq!(
+        (method, p),
+        ("thread.set_model", json!({ "thread_id": "a", "model": "small", "effort": "low" }))
+    );
+    app.answer(&key, Ok(()));
+    let mut now = summary("a", "running", 1);
+    now.thread.model = Some("small".into());
+    now.thread.effort = Some("low".into());
+    app.send(News::Thread(now));
+    app.click("effort");
+    app.cx.simulate_keystrokes("down enter");
+    app.draw();
+    assert_eq!(app.did().2, json!({ "thread_id": "a", "model": "small", "effort": "low" }));
+}
+
+#[gpui_kit::test]
+fn a_new_thread_gets_the_chosen_model(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![]);
+    app.click("new-thread");
+    assert!(app.asked_all().contains(&"Models(Codex)".into()));
+    app.send(models(Provider::Codex));
+    app.click("new-model");
+    app.cx.simulate_keystrokes("down down enter");
+    app.draw();
+    app.click("new-effort");
+    app.cx.simulate_keystrokes("down enter");
+    app.draw();
+    let form = app.desk.read_with(app.cx, |d, _| d.form().cloned()).unwrap();
+    let dir = std::env::temp_dir();
+    app.cx.update(|window, cx| form.update(cx, |f, cx| f.write("do it", dir.to_str().unwrap(), window, cx)));
+    app.draw();
+    app.click("start");
+    let p = app.did().2;
+    let thread = if p["thread"].is_object() { &p["thread"] } else { &p };
+    assert_eq!((&thread["model"], &thread["effort"]), (&json!("big"), &json!("low")));
 }

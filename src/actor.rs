@@ -1,6 +1,6 @@
 //! The only task that changes a thread. It takes requests and agent events one at a time.
 
-use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem, Found};
+use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem, Choice, Found};
 use crate::hub::Config;
 use crate::model::*;
 use crate::output::{OutputFile, Outputs};
@@ -53,6 +53,11 @@ pub enum Request {
         /// To use from now on.
         model: Option<String>,
         reply: Reply<()>,
+    },
+    /// From the next prompt on.
+    Choose {
+        choice: Choice,
+        reply: Reply<Thread>,
     },
     Shutdown {
         done: oneshot::Sender<()>,
@@ -366,11 +371,19 @@ impl Actor {
                 self.close_agent().await;
                 if let Some(model) = model {
                     self.thread.model = Some(model.clone());
-                    let id = self.thread.id.clone();
-                    let sql = "UPDATE thread SET model = ?2 WHERE id = ?1";
-                    self.store.write(move |tx| Ok(tx.db.execute(sql, [id, model])?)).await?;
+                    let (id, effort) = (self.thread.id.clone(), self.thread.effort.clone());
+                    self.store.write(move |tx| tx.set_model(&id, Some(&model), effort.as_deref())).await?;
                 }
                 let _ = reply.send(Ok(()));
+                Ok(())
+            }
+            Request::Choose { choice, reply } => {
+                let (id, new) = (self.thread.id.clone(), choice.clone());
+                self.store
+                    .write(move |tx| tx.set_model(&id, new.model.as_deref(), new.effort.as_deref()))
+                    .await?;
+                (self.thread.model, self.thread.effort) = (choice.model, choice.effort);
+                let _ = reply.send(Ok(self.thread.clone()));
                 Ok(())
             }
             Request::Shutdown { .. } => unreachable!("handled by the main loop"),
@@ -442,7 +455,8 @@ impl Actor {
             if let Some(origin) = self.thread.forked_from.as_ref().filter(|_| !has_history) {
                 text = format!("{}\n\n{text}", about_the_copy(origin, &self.thread));
             }
-            self.tell(AgentCommand::StartTurn { message_id: turn.id.clone(), text });
+            let choice = Choice::of(&self.thread);
+            self.tell(AgentCommand::StartTurn { message_id: turn.id.clone(), text, choice });
             self.turn = Some(turn);
         } else if self.agent.is_none() {
             self.starts += 1;

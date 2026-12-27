@@ -146,6 +146,24 @@ impl Fake {
                 reply = json!({ "still_queued": [], "cancelled": [last.lines().last().unwrap()] });
             }
             "interrupt" if self.mode() == "ignore stop" => return,
+            "initialize" => {
+                let model =
+                    |id: &str, older: bool| json!({ "value": id, "displayName": id, "overflow": older });
+                reply =
+                    json!({ "models": [model("default", false), model("big", false), model("old", true)] });
+            }
+            "set_model" if msg["request"]["model"] == "nonsense" => {
+                return say(json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "error", "request_id": msg["request_id"], "error": "Model 'nonsense' not found",
+                    },
+                }));
+            }
+            "set_model" => self.log("choices", msg["request"]["model"].as_str().unwrap()),
+            "apply_flag_settings" => {
+                self.log("choices", msg["request"]["settings"]["effortLevel"].as_str().unwrap_or("none"));
+            }
             "get_usage" => {
                 self.log("usage", &std::process::id().to_string());
                 let limit = json!({ "utilization": 40, "resets_at": null });

@@ -36,7 +36,6 @@ struct ActiveTurn {
 
 struct Session {
     link: Link,
-    thread: Thread,
     /// The thread's ID at Codex.
     native_id: String,
     stop_timeout: Duration,
@@ -165,7 +164,6 @@ impl Session {
         link.follow(&native_id);
         let session = Self {
             link,
-            thread,
             native_id: native_id.clone(),
             stop_timeout: codex.config.stop_timeout,
             events,
@@ -229,9 +227,8 @@ impl Session {
 
     async fn on_command(&mut self, command: AgentCommand) -> Result<()> {
         match command {
-            AgentCommand::StartTurn { message_id, text } => {
-                let effort = self.thread.effort.as_deref();
-                let params = protocol::start_turn(&self.native_id, &message_id, &text, effort);
+            AgentCommand::StartTurn { message_id, text, choice } => {
+                let params = protocol::start_turn(&self.native_id, &message_id, &text, &choice);
                 let id = self.link.request("turn/start", params).await?;
                 self.pending.insert(id, Pending::StartTurn);
                 self.turn = Some(ActiveTurn::default());

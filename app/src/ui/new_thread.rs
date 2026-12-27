@@ -12,7 +12,8 @@ pub struct Form {
     id: String,
     task: Entity<TextareaState>,
     folder: Entity<InputState>,
-    model: Entity<InputState>,
+    models: Entity<Models>,
+    choice: Choice,
     folders: Vec<String>,
     provider: Provider,
     access: Access,
@@ -48,20 +49,29 @@ fn in_git(folder: &Path) -> bool {
 }
 
 impl Form {
-    pub fn new(folders: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        folders: Vec<String>,
+        models: Entity<Models>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let task = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10));
         let first = folders.first().cloned().unwrap_or_default();
         let folder =
             cx.new(|cx| InputState::new(window, cx).default_value(first).placeholder("~/code/project"));
-        let model = cx.new(|cx| InputState::new(window, cx).placeholder("The agent's own default"));
         let changed = |_: &mut Self, _: Entity<_>, _: &InputEvent, cx: &mut Context<Self>| cx.notify();
-        let inputs =
-            vec![cx.subscribe(&task, |_, _, _: &InputEvent, cx| cx.notify()), cx.subscribe(&folder, changed)];
+        models.update(cx, |m, _| m.look(Provider::Codex));
+        let inputs = vec![
+            cx.observe(&models, |_, _, cx| cx.notify()),
+            cx.subscribe(&task, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&folder, changed),
+        ];
         Self {
             id: new_id(),
             task,
             folder,
-            model,
+            models,
+            choice: Choice::default(),
             folders,
             provider: Provider::Codex,
             access: Access::Workspace,
@@ -110,13 +120,12 @@ impl Form {
         let Some(cwd) = cwd.to_str() else {
             return self.failed("The folder's name is not valid text".into(), cx);
         };
-        let model = self.model.read(cx).value().trim().to_owned();
         let thread = Thread {
             id: self.id.clone(),
             provider: self.provider,
             cwd: cwd.to_owned(),
-            model: (!model.is_empty()).then_some(model),
-            effort: None,
+            model: self.choice.model.clone(),
+            effort: self.choice.effort.clone(),
             access: self.access,
             native_id: None,
             worktree: None,
@@ -192,7 +201,11 @@ impl Render for Form {
         for p in [Provider::Codex, Provider::Claude, Provider::Antigravity] {
             let button = choice(agent(p), self.provider == p, cx);
             agents = agents.child(button.on_click(cx.listener(move |this, _, _, cx| {
-                this.provider = p;
+                if this.provider != p {
+                    this.provider = p;
+                    this.choice = Choice::default();
+                    this.models.update(cx, |m, _| m.look(p));
+                }
                 cx.notify();
             })));
         }
@@ -223,6 +236,27 @@ impl Render for Form {
         }
         let note = quiet(self.access_note(), cx).when(self.access == Access::Full, |d| d.text_color(c.ask));
         let empty = self.task(cx).is_empty();
+        let form = cx.entity().downgrade();
+        let place = models::Place {
+            anchor: gpui_kit::Anchor::TopLeft,
+            own: Some("The agent's own default"),
+            note: None,
+            effort: true,
+            off: self.starting,
+        };
+        let model_menus = models::menus(
+            &self.models,
+            self.provider,
+            &self.choice,
+            place,
+            move |choice, _, cx| {
+                let _ = form.update(cx, |form, cx| {
+                    form.choice = choice;
+                    cx.notify();
+                });
+            },
+            cx,
+        );
         v_flex()
             .gap_4()
             .text_size(px(14.))
@@ -244,7 +278,7 @@ impl Render for Form {
                     .child(recent),
             ))
             .child(field("Agent", agents))
-            .child(field("Model", Input::new(&self.model)))
+            .child(field("Model", model_menus))
             .child(field("Access", accesses.into_any_element()).child(note))
             .child(
                 v_flex()

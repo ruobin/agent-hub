@@ -2,10 +2,13 @@
 
 use crate::agent::AgentItem;
 use crate::delegation::{McpServer, SERVER_NAME, TOOLS};
-use crate::model::{Access, Decision, ItemKind, ItemStatus, Thread, TurnStatus};
+use crate::model::{Access, Decision, ItemKind, ItemStatus, ModelInfo, Thread, TurnStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
+
+/// From low to high.
+const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 pub const VERSION: u64 = 1;
 /// The agent's history has no IDs for prompts, but it keeps what is attached to them.
@@ -131,6 +134,35 @@ pub fn text_item(native_id: String, kind: ItemKind, text: Option<String>) -> Age
 }
 
 /// Only the lines that differ, because the agent sends whole files.
+/// What `agy models` prints: one line for each model and effort, with its ID, a tab and its name.
+pub fn models(said: &str) -> Vec<ModelInfo> {
+    let mut all: Vec<ModelInfo> = vec![];
+    for (id, name) in said.lines().filter_map(|l| l.split_once('\t')) {
+        let (id, name) = (id.trim(), name.trim());
+        let effort = EFFORTS.iter().find(|e| id.strip_suffix(**e).is_some_and(|i| i.ends_with('-')));
+        let (id, name) = match effort {
+            Some(e) => (&id[..id.len() - e.len() - 1], name.rsplit_once(" (").map_or(name, |(name, _)| name)),
+            None => (id, name),
+        };
+        let at = all.iter().position(|m| m.id == id).unwrap_or_else(|| {
+            all.push(ModelInfo {
+                id: id.into(),
+                name: name.into(),
+                about: None,
+                efforts: vec![],
+                older: false,
+                same_as: None,
+            });
+            all.len() - 1
+        });
+        all[at].efforts.extend(effort.map(|e| (*e).to_owned()));
+    }
+    for m in &mut all {
+        m.efforts.sort_by_key(|e| EFFORTS.iter().position(|x| x == e));
+    }
+    all
+}
+
 fn diff(old: &str, new: &str) -> String {
     let (old, new): (Vec<_>, Vec<_>) = (old.lines().collect(), new.lines().collect());
     let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -260,6 +292,15 @@ pub fn is_tool(u: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_is_listed_once_with_its_efforts() {
+        let said = "Fetching available models...\nneon-high\tNeon (High)\nneon-xhigh\tNeon (XHigh)\nneon-low\tNeon (Low)\n\
+                    solo\tSolo (Neon)\n";
+        let all = models(said);
+        let all: Vec<_> = all.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.efforts.join(" "))).collect();
+        assert_eq!(all, [("neon", "Neon", "low high xhigh".into()), ("solo", "Solo (Neon)", String::new())]);
+    }
 
     #[test]
     fn shows_only_the_lines_that_changed() {

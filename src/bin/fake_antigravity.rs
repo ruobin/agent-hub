@@ -169,6 +169,9 @@ impl Fake {
             "session/prompt" => return self.turn(id, params),
             _ => {
                 self.log("settings", &params.to_string());
+                if let Some(choice) = params["modelId"].as_str().or(params["value"].as_str()) {
+                    self.log("choices", choice);
+                }
                 json!({})
             }
         };
@@ -182,6 +185,9 @@ fn main() {
         Fake { dir: std::env::var("FAKE_ANTIGRAVITY").unwrap().into(), prompt: None, command: None };
     fake.log("starts", &std::process::id().to_string());
     fake.log("args", &args.join(" "));
+    if args.last().is_some_and(|a| a == "models") {
+        return print!("Fetching...\nbig-high\tBig (High)\nbig-low\tBig (Low)\none\tOne\n");
+    }
     for line in std::io::stdin().lock().lines() {
         let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match (msg["method"].as_str(), msg.get("id")) {

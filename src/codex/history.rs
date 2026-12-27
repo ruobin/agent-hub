@@ -3,7 +3,7 @@
 use super::protocol;
 use super::server::{Codex, Link};
 use crate::agent::{PastSession, PastTurn};
-use crate::model::{Session, Usage, title};
+use crate::model::{ModelInfo, Session, Usage, title};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -46,6 +46,13 @@ pub async fn usage(codex: &Codex) -> Result<Usage> {
     let read = timeout(TIMEOUT, link.call("account/rateLimits/read", json!({}))).await;
     link.release().await;
     crate::usage::codex(&read.context("Codex did not answer")??)
+}
+
+pub async fn models(codex: &Codex) -> Result<Vec<ModelInfo>> {
+    let mut link = codex.connect().await?;
+    let read = timeout(TIMEOUT, link.call("model/list", json!({}))).await;
+    link.release().await;
+    protocol::models(&read.context("Codex did not answer")??)
 }
 
 fn name(t: &Value) -> Option<&str> {

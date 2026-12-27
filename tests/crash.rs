@@ -207,6 +207,7 @@ with_all!(
     a_stop_also_drops_what_was_added,
     a_crash_does_not_send_what_was_added_twice,
     a_copy_runs_alongside,
+    a_model_is_chosen_in_the_middle,
 );
 
 async fn c1_before_the_prompt_is_saved(p: Provider) {
@@ -1321,6 +1322,56 @@ async fn a_copy_runs_alongside(p: Provider) {
     c.send(&new_id()).await.unwrap();
     c.until("another turn", |s| s.turns.len() == 2 && s.turns[1].status == TurnStatus::Completed).await;
     assert_eq!(c.log("forks").len(), 1);
+}
+
+/// Another model answers from the next prompt on, in the same conversation.
+async fn a_model_is_chosen_in_the_middle(p: Provider) {
+    let mut c = Crash::new(p, "stop halfway", "").await;
+    c.send(&new_id()).await.unwrap();
+    let native = c.until("text", |s| !s.items.is_empty()).await.thread.native_id;
+    let id = c.thread.clone();
+    let choose = |model: &str| json!({ "thread_id": id, "model": model, "effort": "low" });
+    let set: Thread = c.client().await.call("thread.set_model", choose("big")).await.unwrap();
+    assert_eq!((set.model.as_deref(), set.effort.as_deref()), (Some("big"), Some("low")));
+    assert!(c.log("choices").is_empty(), "the turn that runs keeps its model");
+    let next = new_id();
+    c.send(&next).await.unwrap();
+    c.mode("finish");
+    c.stop().await;
+    // A stop also drops what waits.
+    let next = if c.log("prompts").contains(&next) { next } else { new_id() };
+    c.send(&next).await.unwrap();
+    let done = |s: &Snapshot| s.turns.iter().any(|t| t.id == next && t.status == TurnStatus::Completed);
+    let snap = c.until("the next turn", done).await;
+    assert_eq!((snap.thread.native_id, c.log("starts").len()), (native, 1), "the agent stays");
+    assert_eq!(c.log("choices"), ["big", "low"]);
+    // One that the agent does not have fails the prompt, and does not let another model answer it.
+    c.client().await.call::<Thread>("thread.set_model", choose("nonsense")).await.unwrap();
+    let bad = new_id();
+    c.send(&bad).await.unwrap();
+    let snap =
+        c.until("the failure", |s| s.turns.last().is_some_and(|t| t.status == TurnStatus::Failed)).await;
+    assert!(snap.turns.last().unwrap().error.as_ref().unwrap().contains("nonsense"));
+    assert!(!c.log("prompts").contains(&bad));
+    // It stays chosen after a crash, until the user chooses again.
+    c.crash();
+    assert_eq!(c.snapshot().await.thread.model.as_deref(), Some("nonsense"));
+    c.client().await.call::<Thread>("thread.set_model", choose("big")).await.unwrap();
+    let last = new_id();
+    c.send(&last).await.unwrap();
+    c.until("the last turn", |s| s.turns.iter().any(|t| t.id == last && t.status == TurnStatus::Completed))
+        .await;
+}
+
+#[tokio::test]
+async fn the_models_of_each_agent() {
+    let mut c = Crash::new(Provider::Codex, "finish", "").await;
+    for (p, ids) in [("codex", &["big"][..]), ("claude", &["big", "old"]), ("antigravity", &["big", "one"])] {
+        let all: Vec<ModelInfo> =
+            c.client().await.call("model.list", json!({ "provider": p })).await.unwrap();
+        assert_eq!(all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ids, "{p}");
+        assert_eq!(all.last().unwrap().older, p == "claude");
+    }
 }
 
 #[tokio::test]

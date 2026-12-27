@@ -5,6 +5,6 @@ pub mod protocol;
 mod server;
 mod session;
 
-pub use history::{session, sessions, usage};
+pub use history::{models, session, sessions, usage};
 pub use server::{Codex, SessionConfig};
 pub use session::{find_prompt, spawn};

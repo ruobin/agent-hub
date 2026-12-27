@@ -340,6 +340,22 @@ pub struct Usage {
     pub error: Option<String>,
 }
 
+/// A model that a provider offers to this account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// What a thread's `model` takes.
+    pub id: String,
+    pub name: String,
+    /// What it is good for, if the provider says.
+    pub about: Option<String>,
+    /// What a thread's `effort` takes with it, from low to high.
+    pub efforts: Vec<String>,
+    /// The provider keeps it apart from its current ones.
+    pub older: bool,
+    /// Another name for the same model, such as the full one of an alias.
+    pub same_as: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limit {
     /// It counts for the provider's own models in general, not only for some.

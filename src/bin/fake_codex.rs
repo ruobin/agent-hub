@@ -125,6 +125,11 @@ fn main() {
             "thread/resume" if fake.history(thread).is_none() => say(missing),
             "thread/resume" => say(json!({ "id": id, "result": { "thread": { "id": thread } } })),
             // Two pages of each, in the mode for looking at old sessions.
+            "model/list" => {
+                let model =
+                    |id: &str, hidden: bool| json!({ "model": id, "displayName": id, "hidden": hidden });
+                say(json!({ "id": id, "result": { "data": [model("big", false), model("secret", true)] } }));
+            }
             "account/rateLimits/read" => {
                 say(json!({ "id": id, "error": { "message": "not signed in" } }));
             }
@@ -164,7 +169,15 @@ fn main() {
                 Some(turns) => say(json!({ "id": id, "result": { "thread": { "turns": turns } } })),
                 None => say(missing),
             },
-            "turn/start" => fake.turn(id, p),
+            "turn/start" if p["model"] == "nonsense" => {
+                say(json!({ "id": id, "error": { "message": "The 'nonsense' model is not supported" } }));
+            }
+            "turn/start" => {
+                for choice in [&p["model"], &p["effort"]].into_iter().filter_map(Value::as_str) {
+                    fake.log("choices", choice);
+                }
+                fake.turn(id, p);
+            }
             "turn/steer" => {
                 let prompt = p["clientUserMessageId"].as_str().unwrap();
                 let mode = fake.mode();

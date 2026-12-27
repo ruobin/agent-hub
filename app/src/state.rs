@@ -96,6 +96,10 @@ impl State {
                 self.threads.remove(&t.thread.id);
             }
             News::Thread(t) => {
+                // Its model may be another one now.
+                if let Some(open) = self.open.as_mut().filter(|o| o.thread.id == t.thread.id) {
+                    open.thread = t.thread.clone();
+                }
                 self.threads.insert(t.thread.id.clone(), t);
             }
             News::Offline(why) => self.offline = Some(why),
@@ -133,6 +137,7 @@ impl State {
             | News::Sessions { .. }
             | News::Imported { .. }
             | News::Graph { .. }
+            | News::Models { .. }
             | News::Usage(_) => {}
         }
     }

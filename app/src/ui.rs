@@ -4,6 +4,7 @@ mod approvals;
 mod daemon;
 mod import;
 mod map;
+mod models;
 mod new_thread;
 mod prompt;
 mod usage;
@@ -13,6 +14,7 @@ use crate::notices;
 use crate::paint::{self, Painter, Side, Styles};
 use crate::state::{Family, Group, Row, State, group};
 use crate::text::{changes, last_lines, plain, short_path};
+use agent_hub::agent::Choice;
 use agent_hub::model::*;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogId;
@@ -29,6 +31,7 @@ use gpui_kit::{
 };
 pub use import::Importer;
 pub use map::places;
+use models::Models;
 pub use new_thread::Form;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -85,6 +88,7 @@ pub struct Desk {
     dialog: Option<DialogId>,
     importer: Option<Entity<Importer>>,
     plans: usage::Plans,
+    models: Entity<Models>,
     /// Shown instead of the conversation.
     map: Option<map::Map>,
     /// Started once by itself. After that the user decides.
@@ -245,6 +249,7 @@ impl Desk {
                 }
             }
         });
+        let models = cx.new(|_| Models::new(asks.clone()));
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true));
         let entered = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => this.send(true, window, cx),
@@ -289,6 +294,7 @@ impl Desk {
             importer: None,
             map: None,
             plans: usage::Plans::new(window, cx),
+            models,
             start_tried: false,
             noticed: HashMap::new(),
             introduce: None,
@@ -304,6 +310,12 @@ impl Desk {
         let news = match news {
             News::Sessions { n, result } => return self.found(n, result, cx),
             News::Imported { session, result } => return self.imported(&session, result, window, cx),
+            News::Models { provider, result } => {
+                return self.models.update(cx, |m, cx| {
+                    m.found(provider, result);
+                    cx.notify();
+                });
+            }
             News::Usage(result) => return self.plans_found(result, cx),
             News::Graph { thread, result } => return self.mapped(&thread, result, cx),
             news => news,
@@ -317,6 +329,10 @@ impl Desk {
             && self.selected.as_ref() != Some(&s.thread.id)
         {
             return;
+        }
+        if let News::Opened(s) = &news {
+            let provider = s.thread.provider;
+            self.models.update(cx, |m, _| m.look(provider));
         }
         self.notify(&news, window, cx);
         self.daemon_news(&news, cx);
@@ -361,7 +377,7 @@ impl Desk {
             }
             (Key::Fork(thread), Ok(())) => self.forked(&thread, window, cx),
             // The change itself comes with the news.
-            (Key::Again(_) | Key::Stop(_) | Key::Answer(_), Ok(())) => {}
+            (Key::Again(_) | Key::Model(_) | Key::Stop(_) | Key::Answer(_), Ok(())) => {}
         }
     }
 
@@ -617,7 +633,7 @@ impl Desk {
         let about = [
             Some(agent(t.provider).to_owned()),
             agents(self.state.agents(&t.id)),
-            t.model.clone(),
+            self.models.read(cx).name(t.provider, &Choice::of(t)),
             Some(access.into()),
             Some(t.cwd.clone()),
             place,

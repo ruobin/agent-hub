@@ -18,7 +18,8 @@ pub struct Importer {
     provider: Provider,
     text: Entity<InputState>,
     folder: Entity<InputState>,
-    model: Entity<InputState>,
+    models: Entity<Models>,
+    choice: Choice,
     folders: Vec<String>,
     /// Filled in for Antigravity, which needs one. It goes again with the choice of another agent.
     filled_in: Option<String>,
@@ -45,24 +46,34 @@ pub enum ImporterEvent {
 impl EventEmitter<ImporterEvent> for Importer {}
 
 impl Importer {
-    fn new(folders: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        folders: Vec<String>,
+        models: Entity<Models>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = |hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(hint))
         };
         let text = input("Words from the title or folder", window, cx);
         let folder = input("Any folder", window, cx);
-        let model = input("As the agent decides", window, cx);
+        models.update(cx, |m, _| m.look(Provider::Claude));
         let typed = |this: &mut Self, _: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::Change) {
                 this.search_soon(cx);
             }
         };
-        let subscriptions = vec![cx.subscribe(&text, typed), cx.subscribe(&folder, typed)];
+        let subscriptions = vec![
+            cx.observe(&models, |_, _, cx| cx.notify()),
+            cx.subscribe(&text, typed),
+            cx.subscribe(&folder, typed),
+        ];
         Self {
             provider: Provider::Claude,
             text,
             folder,
-            model,
+            models,
+            choice: Choice::default(),
             folders,
             filled_in: None,
             scripted: false,
@@ -127,13 +138,12 @@ impl Importer {
         if self.chosen.is_empty() || !self.waiting.is_empty() {
             return;
         }
-        let model = Some(self.model.read(cx).value().trim().to_owned()).filter(|m| !m.is_empty());
         let import = |s: &Session| Import {
             provider: self.provider,
             session: s.id.clone(),
             cwd: s.cwd.clone(),
             access: self.access,
-            model: model.clone(),
+            model: self.choice.model.clone(),
         };
         let all: Vec<_> = self.chosen.iter().map(import).collect();
         self.waiting = all.iter().map(|i| i.session.clone()).collect();
@@ -223,7 +233,11 @@ impl Render for Importer {
         for p in [Provider::Codex, Provider::Claude, Provider::Antigravity] {
             let button = choice(agent(p), self.provider == p, cx).disabled(busy);
             agents = agents.child(button.on_click(cx.listener(move |this, _, window, cx| {
-                this.provider = p;
+                if this.provider != p {
+                    this.provider = p;
+                    this.choice = Choice::default();
+                    this.models.update(cx, |m, _| m.look(p));
+                }
                 this.chosen.clear();
                 this.fill_in_folder(window, cx);
                 if p == Provider::Antigravity && this.access == Access::ReadOnly {
@@ -279,6 +293,27 @@ impl Render for Importer {
         }
         let note = quiet(access_note(self.access, self.provider), cx)
             .when(self.access == Access::Full, |d| d.text_color(c.ask));
+        let this = cx.entity().downgrade();
+        let place = models::Place {
+            anchor: gpui_kit::Anchor::BottomLeft,
+            own: Some("As the agent decides"),
+            note: None,
+            effort: false,
+            off: busy,
+        };
+        let model_menu = models::menus(
+            &self.models,
+            self.provider,
+            &self.choice,
+            place,
+            move |choice, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.choice = choice;
+                    cx.notify();
+                });
+            },
+            cx,
+        );
         let label = match (busy, self.chosen.len()) {
             (true, _) => "Importing".to_owned(),
             (_, 0) => "Import".into(),
@@ -308,7 +343,7 @@ impl Render for Importer {
                 )
             })
             .child(field("Access, if you continue it", accesses.into_any_element()).child(note))
-            .child(field("Model, if you continue it", Input::new(&self.model)))
+            .child(field("Model, if you continue it", model_menu))
             .child(
                 h_flex()
                     .justify_between()
@@ -349,7 +384,8 @@ impl Desk {
             folders.insert(0, current);
             folders.truncate(4);
         }
-        let importer = cx.new(|cx| Importer::new(folders, window, cx));
+        let this_models = self.models.clone();
+        let importer = cx.new(|cx| Importer::new(folders, this_models, window, cx));
         let events = cx.subscribe_in(&importer, window, |this, _, event, window, cx| match event {
             ImporterEvent::Search(n, query) => {
                 let _ = this.asks.send(Ask::Sessions { n: *n, query: query.clone() });

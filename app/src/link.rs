@@ -24,6 +24,8 @@ pub enum Key {
     Fork(String),
     /// The prompt of this turn, once more.
     Again(String),
+    /// The model of this thread.
+    Model(String),
     /// This thread.
     Stop(String),
     /// This approval.
@@ -52,6 +54,8 @@ pub enum Ask {
     Import(Vec<Import>),
     /// How much of each plan is used. `true` if the user asks to look again.
     Usage(bool),
+    /// What this agent offers.
+    Models(Provider),
     /// Who started whom, around this thread.
     Graph(String),
     /// Follow this thread, instead of the one before.
@@ -67,6 +71,10 @@ pub enum Ask {
 
 #[derive(Debug)]
 pub enum News {
+    Models {
+        provider: Provider,
+        result: Result<Vec<ModelInfo>, String>,
+    },
     Usage(Result<Vec<Usage>, String>),
     Graph {
         thread: String,
@@ -168,6 +176,14 @@ async fn run(home: PathBuf, news: mpsc::Sender<News>, mut asks: mpsc::UnboundedR
                         news.send(News::Usage(once(&home, "usage.get", params).await.and_then(read))).await;
                 });
             }
+            Ask::Models(provider) => {
+                let (home, news) = (home.clone(), news.clone());
+                tokio::spawn(async move {
+                    let params = serde_json::json!({ "provider": provider });
+                    let result = once(&home, "model.list", params).await.and_then(read);
+                    let _ = news.send(News::Models { provider, result }).await;
+                });
+            }
             Ask::Graph(thread) => {
                 let (home, news) = (home.clone(), news.clone());
                 tokio::spawn(async move {
@@ -257,7 +273,7 @@ async fn thread(
                            None => return Ok(()),
                            Some(
                                Ask::Start | Ask::Open(_) | Ask::Do { .. } | Ask::Sessions { .. } | Ask::Import(_)
-        | Ask::Usage(_) | Ask::Graph(_),
+        | Ask::Usage(_) | Ask::Graph(_) | Ask::Models(_),
                            ) => {
                                unreachable!("handled by the caller")
                            }

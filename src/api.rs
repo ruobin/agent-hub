@@ -2,6 +2,7 @@
 //! `{"id", "error"}`. After `hub.watch` or `thread.watch` they also get `{"event"}` messages, until
 //! they disconnect. So a client that shows one thread after another opens a connection for each.
 
+use crate::agent::Choice;
 use crate::delegation::{MAX_WAIT, Task};
 use crate::hub::Hub;
 use crate::model::*;
@@ -238,6 +239,23 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
         "thread.graph" => {
             let id = params::<ThreadId>(p)?.thread_id;
             json!(hub.store.read(move |db, _| store::graph(db, &id)).await?)
+        }
+        "thread.set_model" => {
+            #[derive(Deserialize)]
+            struct Set {
+                thread_id: String,
+                model: Option<String>,
+                effort: Option<String>,
+            }
+            let p: Set = params(p)?;
+            json!(hub.choose_model(&p.thread_id, Choice { model: p.model, effort: p.effort }).await?)
+        }
+        "model.list" => {
+            #[derive(Deserialize)]
+            struct Of {
+                provider: Provider,
+            }
+            json!(hub.models(params::<Of>(p)?.provider).await?)
         }
         "usage.get" => {
             #[derive(Deserialize)]

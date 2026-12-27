@@ -2,6 +2,7 @@
 
 use crate::acp::AcpConfig;
 use crate::actor::{self, Reply, Request};
+use crate::agent::Choice;
 use crate::claude::ClaudeConfig;
 use crate::codex::SessionConfig;
 use crate::model::*;
@@ -15,7 +16,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 /// How much of a thread goes out at once.
@@ -98,6 +99,12 @@ pub struct Fork {
     pub worktree: bool,
 }
 
+const KEEP_MODELS: Duration = Duration::from_secs(1800);
+const MODELS_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// What each provider said last, and when.
+type Models = [tokio::sync::Mutex<Option<(Vec<ModelInfo>, Instant)>>; 3];
+
 pub struct Hub {
     pub store: Store,
     pub(crate) config: Arc<Config>,
@@ -108,6 +115,7 @@ pub struct Hub {
     /// Held while a thread is copied.
     forking: tokio::sync::Mutex<()>,
     pub(crate) usage: crate::usage::Cache,
+    models: Models,
     pub(crate) providers: Arc<Providers>,
     outputs: Outputs,
     actors: Mutex<HashMap<String, mpsc::Sender<Request>>>,
@@ -151,6 +159,7 @@ impl Hub {
             importing: Default::default(),
             forking: Default::default(),
             usage: Default::default(),
+            models: Default::default(),
             providers,
             outputs: Default::default(),
             actors: Mutex::default(),
@@ -299,6 +308,27 @@ impl Hub {
             bail!("the prompt is empty");
         }
         self.ask(thread_id, |reply| Request::Send { turn_id, prompt, now, reply }).await
+    }
+
+    /// Sets the model and effort of a thread, also while its agent works. They count from the next prompt on.
+    pub async fn choose_model(&self, thread_id: &str, choice: Choice) -> Result<Thread> {
+        let clean = |v: Option<String>| v.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let choice = Choice { model: clean(choice.model), effort: clean(choice.effort) };
+        self.ask(thread_id, |reply| Request::Choose { choice, reply }).await
+    }
+
+    /// The models that a provider offers. Asking it takes some seconds, so an answer serves for a while.
+    pub async fn models(&self, provider: Provider) -> Result<Vec<ModelInfo>> {
+        let mut known = self.models[provider as usize].lock().await;
+        if let Some((all, at)) = &*known
+            && at.elapsed() < KEEP_MODELS
+        {
+            return Ok(all.clone());
+        }
+        let found = tokio::time::timeout(MODELS_TIMEOUT, self.providers.models(provider)).await;
+        let all = found.map_err(|_| anyhow!("no answer within {} seconds", MODELS_TIMEOUT.as_secs()))??;
+        *known = Some((all.clone(), Instant::now()));
+        Ok(all)
     }
 
     /// Stops the thread, and then everything it delegated.

@@ -1,7 +1,7 @@
 //! One `claude` process, serving one thread.
 
 use super::{ClaudeConfig, history, protocol};
-use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem};
+use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem, Choice};
 use crate::child::{AgentProcess, LAST_LINES, Schedule};
 use crate::delegation::McpServer;
 use crate::model::{Decision, ItemKind, ItemStatus, Thread, TurnStatus, new_id};
@@ -61,6 +61,13 @@ impl Turn {
     }
 }
 
+struct Held {
+    /// The requests that Claude has not answered yet.
+    waits: Vec<String>,
+    prompt: Value,
+    choice: Choice,
+}
+
 struct Session {
     id: String,
     stop_timeout: Duration,
@@ -70,6 +77,10 @@ struct Session {
     events: mpsc::Sender<AgentEvent>,
     ready: bool,
     turn: Option<Turn>,
+    /// What Claude works with.
+    choice: Choice,
+    /// The turn's prompt, until Claude has changed to another model or effort.
+    held: Option<Held>,
     /// A prompt that we sent during the turn, until Claude takes it up.
     added: Option<String>,
     /// Requests from Claude waiting for the user, by their ID.
@@ -89,7 +100,16 @@ pub fn spawn(
     tokio::spawn(async move {
         let (error, gone) = match start(&config, &store, &thread, has_history, mcp.as_ref()).await {
             Ok((id, process)) => {
-                run(id, process, config.stop_timeout, mcp.is_some(), commands, &events_tx).await
+                run(
+                    id,
+                    Choice::of(&thread),
+                    process,
+                    config.stop_timeout,
+                    mcp.is_some(),
+                    commands,
+                    &events_tx,
+                )
+                .await
             }
             // Nothing was asked of it yet, so nothing is running.
             Err(e) => (Some(format!("{e:#}")), true),
@@ -141,6 +161,7 @@ pub(super) fn leave_out(command: &mut Command) {
 /// everything Claude had started is certainly gone.
 async fn run(
     id: String,
+    choice: Choice,
     mut process: AgentProcess,
     stop_timeout: Duration,
     delegates: bool,
@@ -155,6 +176,8 @@ async fn run(
         events: events.clone(),
         ready: false,
         turn: None,
+        choice,
+        held: None,
         added: None,
         questions: HashMap::new(),
         look: Schedule::new(),
@@ -224,15 +247,33 @@ impl Session {
 
     async fn on_command(&mut self, command: AgentCommand) -> Result<()> {
         match command {
-            AgentCommand::StartTurn { message_id, text } => {
-                self.write(protocol::prompt(&self.id, &message_id, &text)).await?;
+            AgentCommand::StartTurn { message_id, text, choice } => {
+                let prompt = protocol::prompt(&self.id, &message_id, &text);
+                if choice == self.choice {
+                    self.write(prompt).await?;
+                } else {
+                    // Sent only once Claude agrees, or the wrong model could answer it.
+                    let mut waits = vec![];
+                    for (name, request) in [
+                        ("model", protocol::set_model(choice.model.as_deref())),
+                        ("effort", protocol::set_effort(choice.effort.as_deref())),
+                    ] {
+                        let id = format!("{name}-{message_id}");
+                        self.write(protocol::control(&id, request)).await?;
+                        waits.push(id);
+                    }
+                    self.held = Some(Held { waits, prompt, choice });
+                }
                 self.turn = Some(Turn::new(message_id));
             }
             AgentCommand::Add { message_id, text } => {
-                if self.turn.as_ref().is_some_and(|t| t.stop_by.is_none()) {
+                if self.held.is_none() && self.turn.as_ref().is_some_and(|t| t.stop_by.is_none()) {
                     self.write(protocol::prompt(&self.id, &message_id, &text)).await?;
                     self.added = Some(message_id);
                 }
+            }
+            AgentCommand::Interrupt if self.held.take().is_some() => {
+                self.end_turn(TurnStatus::Interrupted, None).await;
             }
             AgentCommand::Interrupt => {
                 let Some(turn) = &mut self.turn else { return Ok(()) };
@@ -328,7 +369,30 @@ impl Session {
                     self.end_turn(TurnStatus::Interrupted, None).await;
                 }
             }
-            _ => {}
+            Some(id) => self.on_choice(id, r).await?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Claude has changed to another model or effort, or cannot.
+    async fn on_choice(&mut self, id: &str, r: &Value) -> Result<()> {
+        let Some(held) = &mut self.held else { return Ok(()) };
+        if !held.waits.iter().any(|w| w == id) {
+            return Ok(());
+        }
+        held.waits.retain(|w| w != id);
+        if r["subtype"] != "success" {
+            self.held = None;
+            // Half of it may have worked, so the next prompt sets both again.
+            self.choice = Choice { model: Some(String::new()), effort: None };
+            let why = r["error"].as_str().unwrap_or("Claude cannot change to this model");
+            self.end_turn(TurnStatus::Failed, Some(why.to_owned())).await;
+        } else if held.waits.is_empty()
+            && let Some(held) = self.held.take()
+        {
+            self.choice = held.choice;
+            self.write(held.prompt).await?;
         }
         Ok(())
     }

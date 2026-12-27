@@ -61,13 +61,15 @@ that no longer exists.
 - **A second `session/prompt` during a turn** joins the work. The first request is answered at once with `end_turn`,
   and the second one when all is done.
 - `session/fork` copies a session that is at work, also from another process and into another folder.
+- `session/set_model` and the options `model` and `thought_level` work between turns. `agy models` lists each model
+  once for each effort. We show it once, with a menu for the effort.
 - `agy usage --json` tells how much of the plan is used, in about 5 seconds.
 - One process takes about 245 MB. Opening a thread again took about 5 seconds, answer included.
 
 ## Checked
 
 `experiments/live_antigravity.py` (16 of 16) and `live_step2.py antigravity` (11 of 11). The findings come from
-`a1_handshake.py` to `a6_long_call.py`, `g1_send_now.py` and `g2_fork.py`.
+`a1_handshake.py` to `a6_long_call.py`, `g1_send_now.py`, `g2_fork.py` and `g3_models.py`.
 
 Not tested: long threads, reaching a plan's limit, hooks, and other ACP agents. The code in
 `src/acp` is general except for the program's flags and how it reports commands and MCP tools.

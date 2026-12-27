@@ -318,6 +318,13 @@ impl Tx<'_> {
         Ok(())
     }
 
+    pub fn set_model(&mut self, id: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+        let sql = "UPDATE thread SET model = ?2, effort = ?3 WHERE id = ?1";
+        self.db.execute(sql, params![id, model, effort])?;
+        self.changed.insert(id.to_owned());
+        Ok(())
+    }
+
     pub fn set_archived(&mut self, id: &str, archived: bool) -> Result<()> {
         let sql = "UPDATE thread SET archived = ?2 WHERE id = ?1 AND archived <> ?2";
         if self.db.execute(sql, params![id, archived])? > 0 {

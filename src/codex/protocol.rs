@@ -1,8 +1,8 @@
 //! The few app-server messages we use. `tests/schema.rs` checks what we send.
 
-use crate::agent::{AgentItem, Found};
+use crate::agent::{AgentItem, Choice, Found};
 use crate::delegation::{McpServer, SERVER_NAME};
-use crate::model::{Access, Decision, ItemKind, ItemStatus, Thread, TurnStatus};
+use crate::model::{Access, Decision, ItemKind, ItemStatus, ModelInfo, Thread, TurnStatus};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
@@ -95,21 +95,42 @@ pub fn turn_result(turn: &Value) -> (TurnStatus, Option<String>) {
     (status, turn["error"]["message"].as_str().map(str::to_owned))
 }
 
-pub fn start_turn(thread: &str, message_id: &str, text: &str, effort: Option<&str>) -> Value {
+/// The answer to `model/list`.
+pub fn models(v: &Value) -> Result<Vec<ModelInfo>> {
+    let all = v["data"].as_array().context("Codex sent no list of models")?;
+    let one = |m: &Value| {
+        let id = m["model"].as_str()?.to_owned();
+        let efforts = m["supportedReasoningEfforts"].as_array().into_iter().flatten();
+        Some(ModelInfo {
+            name: m["displayName"].as_str().unwrap_or(&id).to_owned(),
+            about: m["description"].as_str().map(str::to_owned),
+            efforts: efforts.filter_map(|e| Some(e["reasoningEffort"].as_str()?.to_owned())).collect(),
+            older: false,
+            same_as: None,
+            id,
+        })
+    };
+    Ok(all.iter().filter(|m| m["hidden"] != true).filter_map(one).collect())
+}
+
+/// Codex keeps the model and effort for the turns that follow.
+pub fn start_turn(thread: &str, message_id: &str, text: &str, choice: &Choice) -> Value {
     let mut p = json!({
         "threadId": thread,
         "clientUserMessageId": message_id,
         "input": [{ "type": "text", "text": text }],
     });
-    if let Some(effort) = effort {
-        p["effort"] = json!(effort);
+    for (name, value) in [("model", &choice.model), ("effort", &choice.effort)] {
+        if let Some(value) = value {
+            p[name] = json!(value);
+        }
     }
     p
 }
 
 /// Adds a prompt to a turn that runs. Fails if that is over.
 pub fn steer(thread: &str, turn: &str, message_id: &str, text: &str) -> Value {
-    let mut p = start_turn(thread, message_id, text, None);
+    let mut p = start_turn(thread, message_id, text, &Choice::default());
     p["expectedTurnId"] = json!(turn);
     p
 }

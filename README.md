@@ -10,6 +10,7 @@ program, not a port. It is not affiliated with T3 Tools.
 - **Many agents at once,** each in its own thread, with approvals, stop and resume.
 - **Talk to an agent while it works:** bring a prompt into the running work, queue it, or give it to a copy of the
   agent that works alongside.
+- **Any model that your plan offers,** and another one in the middle of a conversation.
 - **Crash recovery:** if the daemon or an agent dies, each turn is settled by checking the agent's own history.
   No prompt is lost or repeated silently.
 - **Delegation:** an agent can give work to another, also from another provider.
@@ -38,6 +39,8 @@ hub watch 3f2a                          # recent turns, then live
 hub approve 91bc                        # or --deny, or --session
 hub send 3f2a --now "Skip the tests"    # reaches the agent while it works
 hub fork 3f2a "Try it with SQLite"      # a copy of the conversation, in a new worktree
+hub model --provider claude              # the models that an agent offers
+hub model 3f2a opus --effort high       # from the next prompt on
 hub stop 3f2a                           # also drops waiting prompts
 hub retry 3f2a                          # send the last prompt again, if it did not complete
 hub list                                # --archived for the hidden ones
@@ -82,6 +85,7 @@ a few small prompts.
 
 | Read | For |
 |---|---|
+| [docs/learn.md](docs/learn.md) | **New to the code? Start here.** A guided tour, with exercises |
 | [docs/design.md](docs/design.md) | Scope, architecture, storage, and the reasons behind them |
 | [docs/recovery.md](docs/recovery.md) | What happens to a turn when something crashes |
 | [docs/codex.md](docs/codex.md) | How the Codex adapter talks to `codex app-server` |

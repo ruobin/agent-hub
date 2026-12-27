@@ -76,6 +76,8 @@ claude -p --input-format stream-json --output-format stream-json --verbose
 | Resume | `--resume` | Remembered; answered in 1.1 s |
 | Prompt while a turn runs | Another user message | Echoed when Claude takes it up, after the running tool. If the turn ends first, it starts the next turn by itself |
 | Copy a conversation | `--resume <uuid> --fork-session --session-id <new uuid>` | Works while the first runs, and from another folder |
+| Models | In the answer to `initialize` | Those of the account, older ones marked `overflow` |
+| Another model | `control_request` / `set_model`; effort with `apply_flag_settings` | At once, in the same process. An unknown model is refused |
 | Plan usage | `control_request` / `get_usage`, not documented | Answered in about 3 s, without a prompt |
 | Memory | | 42 MB at start, 48 MB after 3 short turns |
 

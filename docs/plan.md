@@ -157,3 +157,4 @@ streaming. SQLite writes whole 4 KB pages, so slow text cannot get near 5 withou
 7. **Desktop app (done 2026-12-27).** See [gui.md](gui.md).
 8. **Importing sessions, and the map (done 2026-12-27).** See [gui.md](gui.md#import).
 9. **Prompts while an agent works (done 2026-12-27).** See [gui.md](gui.md#while-an-agent-works).
+10. **Choosing models (done 2026-12-28).** See [gui.md](gui.md#model-and-effort).

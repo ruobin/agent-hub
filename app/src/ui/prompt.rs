@@ -141,7 +141,8 @@ impl Desk {
         let form = match &self.form {
             Some(form) => form.clone(),
             None => {
-                let form = cx.new(|cx| Form::new(folders, window, cx));
+                let models = self.models.clone();
+                let form = cx.new(|cx| Form::new(folders, models, window, cx));
                 let events = cx.subscribe_in(&form, window, |this, form, event, window, cx| match event {
                     FormEvent::Start(method, params) => {
                         let key = Key::New(form.read(cx).id().to_owned());
@@ -236,15 +237,76 @@ impl Desk {
         // Also of a turn that was to run again.
         let last = open.turns.last().map(|t| Key::Again(t.id.clone()));
         let fork = Key::Fork(id.clone());
-        let problems = [Some(&send), Some(&stop), Some(&fork), last.as_ref()].into_iter().flatten();
+        let model = Key::Model(id.clone());
+        let problems =
+            [Some(&send), Some(&stop), Some(&fork), Some(&model), last.as_ref()].into_iter().flatten();
         let problems = problems.filter_map(|key| self.problems.get(key));
+        let desk = cx.entity().downgrade();
+        let thread = id.clone();
+        let place = models::Place {
+            anchor: gpui_kit::Anchor::BottomLeft,
+            own: None,
+            note: working.then_some("From the next prompt on"),
+            effort: true,
+            off: off || self.busy.contains(&model),
+        };
+        let choose = move |choice: Choice, _: &mut Window, cx: &mut App| {
+            let params = json!({ "thread_id": thread, "model": choice.model, "effort": choice.effort });
+            let key = Key::Model(thread.clone());
+            let _ = desk.update(cx, |desk, cx| desk.ask(key, "thread.set_model", params, cx));
+        };
+        let provider = open.thread.provider;
+        let menus = models::menus(&self.models, provider, &Choice::of(&open.thread), place, choose, cx);
+        let buttons = h_flex()
+            .gap_2()
+            .child(menus.flex_1().min_w_0())
+            .when(working, |d| {
+                let label = if self.busy.contains(&stop) { "Stopping" } else { "Stop" };
+                let button = second("stop", cx).label(label);
+                d.child(button.disabled(off || self.busy.contains(&stop)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        let params = json!({ "thread_id": id });
+                        this.ask(Key::Stop(id.clone()), "thread.stop", params, cx);
+                    },
+                )))
+            })
+            .when(working && !empty, |d| {
+                let copying = self.busy.contains(&fork);
+                let desk = cx.entity().downgrade();
+                let alongside = second("alongside", cx)
+                    .label(if copying { "Copying" } else { "Run alongside" })
+                    .disabled(off || copying)
+                    .tooltip("Give this to a copy of the agent, which works at the same time")
+                    .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomRight, move |menu, _, _| {
+                        let place = |label: &'static str, worktree: bool| {
+                            let desk = desk.clone();
+                            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                let _ = desk.update(cx, |desk, cx| desk.fork(worktree, cx));
+                            })
+                        };
+                        menu.item(place("In a new worktree, from the last commit", true))
+                            .item(place("In the same folder", false))
+                    });
+                let button = second("queue", cx).label("Queue").disabled(off || self.busy.contains(&send));
+                d.child(alongside).child(
+                    button
+                        .tooltip("Send it when this work is done")
+                        .on_click(cx.listener(|this, _, window, cx| this.send(false, window, cx))),
+                )
+            })
+            .child(
+                Button::new("send")
+                    .primary()
+                    .label(if working { "Send now" } else { "Send" })
+                    .disabled(off || empty || self.busy.contains(&send))
+                    .on_click(cx.listener(|this, _, window, cx| this.send(true, window, cx))),
+            );
         v_flex()
             .gap_2()
             .children(problems.map(|p| div().text_color(bad).child(p.clone())))
             .child(
-                h_flex()
-                    .items_end()
-                    .gap_2()
+                v_flex()
+                    .gap_1()
                     .p_2()
                     .rounded(px(11.))
                     .border_1()
@@ -253,55 +315,12 @@ impl Desk {
                     .child(
                         div()
                             .relative()
-                            .flex_1()
-                            .min_w_0()
                             .child(Textarea::new(&self.input).appearance(false).aria_label(hint.clone()))
                             .when(self.input.read(cx).value().is_empty(), |d| {
                                 d.child(quiet(hint, cx).absolute().left_3().top(px(7.)))
                             }),
                     )
-                    .when(working, |d| {
-                        let label = if self.busy.contains(&stop) { "Stopping" } else { "Stop" };
-                        let button = second("stop", cx).label(label);
-                        d.child(button.disabled(off || self.busy.contains(&stop)).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                let params = json!({ "thread_id": id });
-                                this.ask(Key::Stop(id.clone()), "thread.stop", params, cx);
-                            },
-                        )))
-                    })
-                    .when(working && !empty, |d| {
-                        let copying = self.busy.contains(&fork);
-                        let desk = cx.entity().downgrade();
-                        let alongside = second("alongside", cx)
-                            .label(if copying { "Copying" } else { "Run alongside" })
-                            .disabled(off || copying)
-                            .tooltip("Give this to a copy of the agent, which works at the same time")
-                            .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomRight, move |menu, _, _| {
-                                let place = |label: &'static str, worktree: bool| {
-                                    let desk = desk.clone();
-                                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                                        let _ = desk.update(cx, |desk, cx| desk.fork(worktree, cx));
-                                    })
-                                };
-                                menu.item(place("In a new worktree, from the last commit", true))
-                                    .item(place("In the same folder", false))
-                            });
-                        let button =
-                            second("queue", cx).label("Queue").disabled(off || self.busy.contains(&send));
-                        d.child(alongside).child(
-                            button
-                                .tooltip("Send it when this work is done")
-                                .on_click(cx.listener(|this, _, window, cx| this.send(false, window, cx))),
-                        )
-                    })
-                    .child(
-                        Button::new("send")
-                            .primary()
-                            .label(if working { "Send now" } else { "Send" })
-                            .disabled(off || empty || self.busy.contains(&send))
-                            .on_click(cx.listener(|this, _, window, cx| this.send(true, window, cx))),
-                    ),
+                    .child(buttons),
             )
             .into_any_element()
     }

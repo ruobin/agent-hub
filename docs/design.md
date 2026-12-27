@@ -77,7 +77,7 @@ An adapter must also answer one question after a restart: "did you receive this 
 
 Claude and Antigravity fitted this without changing the commands or events. A new adapter needs `spawn`, which also copies a
 conversation if the thread has `forked_from`, and `find_prompt`. To import from it, it also needs `sessions` and `session`
-(`src/sessions.rs`), and `usage` to show its plan (`src/usage.rs`). `src/child.rs` runs its process and keeps track of what that starts.
+(`src/sessions.rs`), `usage` to show its plan (`src/usage.rs`), and `models` to choose from. `src/child.rs` runs its process and keeps track of what that starts.
 
 ## Storage
 

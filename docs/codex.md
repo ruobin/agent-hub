@@ -26,6 +26,8 @@ If a later version drops it, Stop falls back to ending the process.
 | Recovery | `thread/read` with `includeTurns` | Response |
 | List sessions to import | `thread/list` | Response, 100 at a time |
 | Plan usage | `account/rateLimits/read` | Response |
+| Models | `model/list` | Response |
+| Another model | `model` and `effort` in `turn/start` | Codex keeps them for later turns. An unknown one fails the turn |
 | Import one | `thread/read` without turns, then `thread/turns/list` | Response, 20 turns at a time |
 
 While a turn runs, we handle:

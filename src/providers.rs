@@ -7,7 +7,7 @@ use crate::claude::{self, ClaudeConfig};
 use crate::codex::{self, Codex};
 use crate::delegation;
 use crate::hub::Config;
-use crate::model::{Provider, Session, Thread, Usage};
+use crate::model::{ModelInfo, Provider, Session, Thread, Usage};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -90,6 +90,15 @@ impl Providers {
             Provider::Codex => codex::usage(&self.codex).await,
             Provider::Claude => claude::usage(&self.claude, &self.store, &self.home).await,
             Provider::Antigravity => acp::usage(&self.antigravity, &self.home).await,
+        }
+    }
+
+    /// The models it offers. Sends no prompt.
+    pub async fn models(&self, provider: Provider) -> Result<Vec<ModelInfo>> {
+        match provider {
+            Provider::Codex => codex::models(&self.codex).await,
+            Provider::Claude => claude::models(&self.claude, &self.store, &self.home).await,
+            Provider::Antigravity => acp::models(&self.antigravity, &self.home).await,
         }
     }
 

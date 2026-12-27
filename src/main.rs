@@ -51,6 +51,18 @@ enum Command {
         #[arg(long)]
         same_folder: bool,
     },
+    /// Set the model of a thread from its next prompt on, or list those that an agent offers
+    Model {
+        /// Without one, the models of --provider are listed
+        thread: Option<String>,
+        /// Without one, the models of the thread's agent are listed
+        model: Option<String>,
+        /// Such as low, medium or high
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long, default_value = "codex", value_parser = provider)]
+        provider: Provider,
+    },
     /// Send a thread's last prompt again, if it did not complete
     Retry {
         thread: String,
@@ -263,6 +275,29 @@ async fn run(command: Command) -> Result<ExitCode> {
             println!("{}", thread.id);
             if let Some(w) = &thread.worktree {
                 eprintln!("branch {} in {}", clean(&w.branch), clean(&w.path));
+            }
+        }
+        Command::Model { thread, model, effort, provider } => {
+            let thread: Option<Thread> = match thread {
+                Some(t) => {
+                    let id = find(&mut hub, "thread", &t).await?;
+                    let snap: Snapshot = hub.call("thread.watch", json!({ "thread_id": id })).await?;
+                    Some(snap.thread)
+                }
+                None => None,
+            };
+            if let Some(t) = thread.as_ref().filter(|_| model.is_some() || effort.is_some()) {
+                let model = model.or(t.model.clone());
+                let request = json!({ "thread_id": t.id, "model": model, "effort": effort });
+                let t: Thread = hub.call("thread.set_model", request).await?;
+                let or = |v: Option<String>| clean(v.as_deref().unwrap_or("its default"));
+                println!("model {}, effort {}", or(t.model), or(t.effort));
+                return Ok(ExitCode::SUCCESS);
+            }
+            let provider = thread.map_or(provider, |t| t.provider);
+            let all: Vec<ModelInfo> = hub.call("model.list", json!({ "provider": provider })).await?;
+            for m in all {
+                println!("{:28}  {:20}  {}", clean(&m.id), clean(&m.name), clean(&m.efforts.join(" ")));
             }
         }
         Command::Retry { thread, output } => {
