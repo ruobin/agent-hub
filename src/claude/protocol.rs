@@ -1,6 +1,7 @@
 //! The few `stream-json` messages we use, and Claude's content blocks as our items.
 
 use crate::agent::AgentItem;
+use crate::delegation::{McpServer, SERVER_NAME, TOOLS};
 use crate::model::{Access, Decision, ItemKind, ItemStatus, Thread, TurnStatus};
 use serde_json::{Value, json};
 
@@ -9,7 +10,7 @@ const DENIED: &str = "The user said no.";
 const MAX_ERROR: usize = 2000;
 
 /// `resume` says whether `session` already exists.
-pub fn args(t: &Thread, session: &str, resume: bool) -> Vec<String> {
+pub fn args(t: &Thread, mcp: Option<&McpServer>, session: &str, resume: bool) -> Vec<String> {
     let mode = match t.access {
         Access::ReadOnly => "default",
         Access::Workspace => "acceptEdits",
@@ -37,10 +38,20 @@ pub fn args(t: &Thread, session: &str, resume: bool) -> Vec<String> {
         let ask = ["Bash", "Edit", "Write", "NotebookEdit", "mcp__*"];
         args.push(format!("--settings={}", json!({ "permissions": { "ask": ask } })));
     }
+    if let Some(mcp) = mcp {
+        let server = json!({ "command": mcp.command, "args": mcp.args, "timeout": 3_600_000 });
+        args.push(format!("--mcp-config={}", json!({ "mcpServers": { SERVER_NAME: server } })));
+    }
     for (name, value) in [("model", &t.model), ("effort", &t.effort)] {
         args.extend(value.as_ref().map(|v| format!("--{name}={v}")));
     }
     args
+}
+
+/// Whether this asks to use a tool of ours.
+pub fn is_ours(request: &Value) -> bool {
+    let name = request["tool_name"].as_str().and_then(|n| n.strip_prefix("mcp__")?.strip_prefix(SERVER_NAME));
+    name.and_then(|n| n.strip_prefix("__")).is_some_and(|n| TOOLS.contains(&n))
 }
 
 pub fn control(id: &str, request: Value) -> Value {

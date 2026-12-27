@@ -3,7 +3,9 @@
 use crate::agent::{AgentHandle, Found};
 use crate::child::Leftovers;
 use crate::claude::{self, ClaudeConfig};
-use crate::codex::{self, Codex, SessionConfig};
+use crate::codex::{self, Codex};
+use crate::delegation;
+use crate::hub::Config;
 use crate::model::{Provider, Thread};
 use crate::store::Store;
 use anyhow::Result;
@@ -13,21 +15,19 @@ use std::sync::Arc;
 pub struct Providers {
     codex: Arc<Codex>,
     claude: ClaudeConfig,
+    program: PathBuf,
+    home: PathBuf,
     store: Store,
     leftovers: Leftovers,
 }
 
 impl Providers {
     /// Also starts stopping whatever an earlier daemon's agents left running.
-    pub async fn new(
-        codex: SessionConfig,
-        claude: ClaudeConfig,
-        store: Store,
-        home: PathBuf,
-    ) -> Result<Arc<Self>> {
+    pub async fn new(config: &Config, store: Store) -> Result<Arc<Self>> {
         let leftovers = Leftovers::stop(&store).await?;
-        let codex = Codex::new(codex, store.clone(), home);
-        Ok(Arc::new(Self { codex, claude, store, leftovers }))
+        let codex = Codex::new(config.codex.clone(), store.clone(), config.home.clone());
+        let (claude, program, home) = (config.claude.clone(), config.program.clone(), config.home.clone());
+        Ok(Arc::new(Self { codex, claude, program, home, store, leftovers }))
     }
 
     /// Waits for that. Returns whether nothing is certainly left.
@@ -37,9 +37,12 @@ impl Providers {
 
     /// `has_history` says whether the agent has confirmed a prompt in this thread before.
     pub fn spawn(&self, thread: Thread, has_history: bool) -> AgentHandle {
+        let mcp = delegation::server(&thread, &self.program, &self.home);
         match thread.provider {
-            Provider::Codex => codex::spawn(self.codex.clone(), thread),
-            Provider::Claude => claude::spawn(self.claude.clone(), self.store.clone(), thread, has_history),
+            Provider::Codex => codex::spawn(self.codex.clone(), thread, mcp),
+            Provider::Claude => {
+                claude::spawn(self.claude.clone(), self.store.clone(), thread, has_history, mcp)
+            }
         }
     }
 

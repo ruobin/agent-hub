@@ -99,6 +99,8 @@ fn config(home: &std::path::Path, recording: &str, setup: Setup) -> Config {
     Config {
         home: home.to_owned(),
         idle: setup.idle,
+        program: "false".into(),
+        max_delegated: 4,
         claude: ClaudeConfig {
             program: "false".into(),
             config_dir: home.to_owned(),
@@ -118,6 +120,8 @@ async fn new_thread(hub: &Hub, cwd: &std::path::Path) -> String {
         access: Access::Workspace,
         native_id: None,
         worktree: None,
+        delegate: false,
+        parent_turn: None,
     };
     hub.new_thread(thread).await.unwrap().id
 }

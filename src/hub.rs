@@ -25,6 +25,10 @@ pub struct Config {
     pub idle: Duration,
     pub codex: SessionConfig,
     pub claude: ClaudeConfig,
+    /// This program, which agents that may delegate run as their MCP server.
+    pub program: PathBuf,
+    /// How many delegated threads may work at once.
+    pub max_delegated: u32,
 }
 
 impl Config {
@@ -38,8 +42,14 @@ impl Config {
             Ok(s) => s.parse().context("AGENT_HUB_IDLE_SECONDS must be a whole number")?,
             Err(_) => 300,
         };
+        let max_delegated = match std::env::var("AGENT_HUB_MAX_DELEGATED") {
+            Ok(s) => s.parse().context("AGENT_HUB_MAX_DELEGATED must be a whole number")?,
+            Err(_) => 4,
+        };
         Ok(Self {
             home,
+            program: std::env::current_exe()?,
+            max_delegated,
             idle: Duration::from_secs(idle),
             codex: SessionConfig {
                 program: std::env::var("AGENT_HUB_CODEX").unwrap_or_else(|_| "codex".into()),
@@ -68,7 +78,9 @@ impl Config {
 
 pub struct Hub {
     pub store: Store,
-    config: Arc<Config>,
+    pub(crate) config: Arc<Config>,
+    /// Held while a delegated task starts.
+    pub(crate) delegating: tokio::sync::Mutex<()>,
     providers: Arc<Providers>,
     actors: Mutex<HashMap<String, mpsc::Sender<Request>>>,
     /// Held for as long as the daemon runs, so a second one cannot start.
@@ -99,12 +111,11 @@ impl Hub {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let store = Store::open(&config.home.join("hub.sqlite"))?;
-        let providers =
-            Providers::new(config.codex.clone(), config.claude.clone(), store.clone(), config.home.clone())
-                .await?;
+        let providers = Providers::new(&config, store.clone()).await?;
         let hub = Arc::new(Self {
             store,
             config: Arc::new(config),
+            delegating: Default::default(),
             providers,
             actors: Mutex::default(),
             _lock: lock,
@@ -210,7 +221,13 @@ impl Hub {
         self.ask(thread_id, |reply| Request::Send { turn_id, prompt, reply }).await
     }
 
+    /// Stops the thread, and then everything it delegated.
     pub async fn stop(&self, thread_id: &str) -> Result<()> {
+        self.stop_one(thread_id).await?;
+        self.stop_children(thread_id).await
+    }
+
+    pub(crate) async fn stop_one(&self, thread_id: &str) -> Result<()> {
         self.ask(thread_id, |reply| Request::Stop { reply }).await
     }
 

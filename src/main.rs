@@ -73,6 +73,9 @@ enum Command {
     },
     /// List threads
     List,
+    /// Serve a thread's agent, which runs this itself
+    #[command(hide = true)]
+    Mcp { thread: String, home: PathBuf },
 }
 
 #[derive(Args)]
@@ -99,6 +102,9 @@ struct New {
     /// Name the new branch, instead of hub/<ID>
     #[arg(long, requires = "worktree")]
     branch: Option<String>,
+    /// Let the agent give work to other agents, which uses your plans
+    #[arg(long)]
+    delegate: bool,
 }
 
 fn provider(name: &str) -> Result<Provider, String> {
@@ -120,13 +126,16 @@ async fn main() -> ExitCode {
 }
 
 async fn run(command: Command) -> Result<ExitCode> {
+    if let Command::Mcp { thread, home } = command {
+        return agent_hub::mcp::serve(thread, home).await.map(|()| ExitCode::SUCCESS);
+    }
     let config = Config::from_env()?;
     if let Command::Daemon = command {
         return daemon(config).await.map(|()| ExitCode::SUCCESS);
     }
     let mut hub = Client::connect(&config.home).await?;
     match command {
-        Command::Daemon => unreachable!("handled above"),
+        Command::Daemon | Command::Mcp { .. } => unreachable!("handled above"),
         Command::New(new) => {
             let cwd = std::fs::canonicalize(&new.cwd)
                 .with_context(|| format!("cannot find {}", new.cwd.display()))?;
@@ -143,6 +152,8 @@ async fn run(command: Command) -> Result<ExitCode> {
                 },
                 native_id: None,
                 worktree: None,
+                delegate: new.delegate,
+                parent_turn: None,
             };
             let thread: Thread = if new.worktree {
                 let request = json!({ "thread": thread, "branch": new.branch });
@@ -226,13 +237,9 @@ async fn run(command: Command) -> Result<ExitCode> {
                 };
                 let prompt = t.last_turn.map(|t| t.prompt).unwrap_or_default();
                 let first: String = prompt.lines().next().unwrap_or_default().chars().take(50).collect();
-                println!(
-                    "{}  {:6}  {status:14}  {}  {}",
-                    &t.thread.id[..8],
-                    t.thread.provider.as_str(),
-                    clean(&t.thread.cwd),
-                    clean(&first)
-                );
+                let by = t.parent.map(|p| format!("  (for {})", &p[..8])).unwrap_or_default();
+                let (id, agent) = (&t.thread.id[..8], t.thread.provider.as_str());
+                println!("{id}  {agent:6}  {status:14}  {}  {}{by}", clean(&t.thread.cwd), clean(&first));
             }
         }
     }
@@ -273,6 +280,8 @@ fn clean(text: &str) -> String {
 /// Prints a thread as it changes.
 #[derive(Default)]
 struct View {
+    /// The thread being shown. Others are ones it delegated to.
+    thread: String,
     output: bool,
     /// Turns that were there before, which `send` does not show.
     skipped: HashSet<String>,
@@ -285,11 +294,13 @@ struct View {
 
 impl View {
     fn skip(&mut self, snap: &Snapshot) {
+        self.thread = snap.thread.id.clone();
         self.skipped = snap.turns.iter().map(|t| t.id.clone()).collect();
     }
 
     fn replay(&mut self, snap: Snapshot) {
-        for turn in snap.turns {
+        self.thread = snap.thread.id.clone();
+        for turn in &snap.turns {
             println!("> {}", clean(&turn.prompt));
             for item in snap.items.iter().filter(|i| i.turn_id == turn.id) {
                 self.item(item);
@@ -301,15 +312,51 @@ impl View {
                 self.approval(approval);
             }
             if turn.status.is_over() {
-                self.end(&turn);
+                self.end(turn);
             }
+        }
+        for (thread, approvals) in &snap.delegated {
+            self.line();
+            println!("[{} {} is working for this thread]", thread.provider.as_str(), &thread.id[..8]);
+            for approval in approvals {
+                self.approval(approval);
+            }
+        }
+    }
+
+    fn started(&mut self, thread: &Thread, task: &str) {
+        self.line();
+        let first = clean(task.lines().next().unwrap_or_default());
+        println!("[delegated to {} {}] {first}", thread.provider.as_str(), &thread.id[..8]);
+    }
+
+    /// Of a thread that this one delegated to, only what the user may need to act on.
+    fn delegated(&mut self, e: &Envelope) {
+        let id = &e.thread_id[..8];
+        match &e.event {
+            Event::Approval { approval } => {
+                self.line();
+                println!("{id}:");
+                self.approval(approval);
+            }
+            Event::Turn { turn } => {
+                self.line();
+                println!("[{id} {}]", turn.status.as_str());
+            }
+            _ => {}
         }
     }
 
     /// Follows the thread, or only until `until` ends.
     async fn follow(&mut self, hub: &mut Client, until: Option<&str>) -> Result<ExitCode> {
         loop {
-            match hub.event().await?.event {
+            let envelope = hub.event().await?;
+            if envelope.thread_id != self.thread && !matches!(envelope.event, Event::Lagged) {
+                self.delegated(&envelope);
+                continue;
+            }
+            match envelope.event {
+                Event::Delegated { thread, task } => self.started(&thread, &task),
                 Event::Turn { turn } if self.skipped.contains(&turn.id) => {}
                 Event::Turn { turn } => {
                     if turn.status == TurnStatus::Queued && until.is_none() {

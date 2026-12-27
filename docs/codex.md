@@ -80,3 +80,18 @@ Two limits:
   replay tool skips those with their responses, and maps request IDs.
 - **They come from Codex 0.156.1 and 0.157.0,** and `simple` was made without a message ID. They
   cannot prove recovery works. That needs a fake agent and a few live runs.
+
+## Who answers approvals
+
+**We always send `approvalsReviewer: "user"`.** If a client says nothing, Codex may let another model
+(`auto_review`) answer requests to leave the sandbox, and the client never hears of them. Before we set this, on
+2026-12-27, Codex wrote outside its folder without asking in 5 of 5 trials. With it, Codex asked in 5 of 5
+(`experiments/live_reviewer.py`). `tests/schema.rs` checks that we send it.
+
+The user's own Codex rules still apply, so a rule that allows `git commit` means no question.
+
+## What Codex writes to the user's settings
+
+When we open a writable thread in a Git repository, Codex itself adds that repository to `~/.codex/config.toml`
+as `trusted`. We found no way to prevent this (`experiments/d2_codex_defaults.py`). Read-only threads and plain
+folders do not do it.

@@ -1,6 +1,7 @@
 //! The few app-server messages we use. `tests/schema.rs` checks what we send.
 
 use crate::agent::{AgentItem, Found};
+use crate::delegation::{McpServer, SERVER_NAME};
 use crate::model::{Access, Decision, ItemKind, ItemStatus, Thread, TurnStatus};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -23,6 +24,8 @@ fn settings(t: &Thread) -> Map<String, Value> {
     p.insert("cwd".into(), json!(t.cwd));
     p.insert("sandbox".into(), json!(sandbox));
     p.insert("approvalPolicy".into(), json!(approvals));
+    // By default Codex lets another model answer some approvals, and we would never hear of them.
+    p.insert("approvalsReviewer".into(), json!("user"));
     if let Some(model) = &t.model {
         p.insert("model".into(), json!(model));
     }
@@ -30,8 +33,18 @@ fn settings(t: &Thread) -> Map<String, Value> {
 }
 
 /// `thread/start` for a new thread, `thread/resume` for one Codex knows.
-pub fn open_thread(t: &Thread) -> (&'static str, Value) {
+pub fn open_thread(t: &Thread, mcp: Option<&McpServer>) -> (&'static str, Value) {
     let mut p = settings(t);
+    if let Some(mcp) = mcp {
+        // The user allowed these tools by letting the thread delegate.
+        let server = json!({
+            "command": mcp.command,
+            "args": mcp.args,
+            "tool_timeout_sec": 3600,
+            "default_tools_approval_mode": "approve",
+        });
+        p.insert("config".into(), json!({ "mcp_servers": { SERVER_NAME: server } }));
+    }
     match &t.native_id {
         None => ("thread/start", p.into()),
         Some(id) => {

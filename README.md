@@ -22,6 +22,7 @@ hub daemon                              # leave running in its own terminal
 
 hub new --cwd ~/some/project            # prints a thread ID; add --provider claude for Claude
 hub new --cwd ~/some/project --worktree # the same, in a folder and branch of its own
+hub new --cwd ~/some/project --delegate # its agent may give work to other agents
 hub send 3f2a "Explain this project"    # the first few characters of an ID are enough
 hub watch 3f2a                          # recent turns, then live
 hub approve 91bc                        # or --deny, or --session
@@ -40,6 +41,7 @@ sandbox:** it can edit in the folder, and asks about the rest unless your own Cl
 | `AGENT_HUB_IDLE_SECONDS` | `300` |
 | `AGENT_HUB_CODEX` | `codex` |
 | `AGENT_HUB_CLAUDE` | `claude` |
+| `AGENT_HUB_MAX_DELEGATED` | `4` |
 | `AGENT_HUB_LOG` | `info` |
 
 `cargo test` uses recorded sessions and pretend agents, and needs no account. `live_step1.py`,
@@ -55,5 +57,6 @@ a few small prompts.
 | [docs/codex.md](docs/codex.md) | How the Codex adapter talks to `codex app-server` |
 | [docs/claude.md](docs/claude.md) | How the Claude adapter drives `claude`, and what your settings change |
 | [docs/worktrees.md](docs/worktrees.md) | Giving each thread its own copy of a repository |
+| [docs/delegation.md](docs/delegation.md) | Letting an agent give work to another |
 | [docs/plan.md](docs/plan.md) | Build order, experiment results, and the go/no-go test |
 | `experiments/` | The scripts behind those results |

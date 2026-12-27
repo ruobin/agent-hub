@@ -28,6 +28,12 @@ pub async fn uncommitted(dir: &Path) -> Result<usize> {
     Ok(git(dir, ["status", "--porcelain"]).await?.lines().count())
 }
 
+/// The branch that is checked out, if any, and how many files have uncommitted changes.
+pub async fn state(dir: &Path) -> Result<(Option<String>, usize)> {
+    let branch = git(dir, ["branch", "--show-current"]).await?.trim().to_owned();
+    Ok(((!branch.is_empty()).then_some(branch), uncommitted(dir).await?))
+}
+
 /// Makes a worktree of the repository around `cwd`, in `parent`, on a new branch from the last commit.
 /// Returns it with the folder in it that matches `cwd`.
 pub async fn add(cwd: &Path, parent: &Path, branch: &str) -> Result<(Worktree, String)> {

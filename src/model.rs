@@ -93,6 +93,12 @@ pub struct Thread {
     /// Set if we made a worktree for this thread. `cwd` is then inside it.
     #[serde(default)]
     pub worktree: Option<Worktree>,
+    /// Its agent may give work to other agents.
+    #[serde(default)]
+    pub delegate: bool,
+    /// The turn that delegated this thread's work, if one did.
+    #[serde(default)]
+    pub parent_turn: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +166,12 @@ pub enum Event {
     Approval {
         approval: Approval,
     },
+    /// The thread's agent gave work to another. From then on, whoever watches also gets the new
+    /// thread's approvals, and hears when its turns end.
+    Delegated {
+        thread: Thread,
+        task: String,
+    },
     /// The client fell behind and must watch the thread again.
     Lagged,
 }
@@ -179,6 +191,8 @@ pub struct Snapshot {
     pub turns: Vec<Turn>,
     pub items: Vec<Item>,
     pub approvals: Vec<Approval>,
+    /// Threads this one delegated to that are still at work, and their open approvals.
+    pub delegated: Vec<(Thread, Vec<Approval>)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -186,6 +200,8 @@ pub struct ThreadSummary {
     pub thread: Thread,
     pub last_turn: Option<Turn>,
     pub open_approvals: u32,
+    /// The thread that delegated this one.
+    pub parent: Option<String>,
 }
 
 pub fn new_id() -> String {

@@ -22,6 +22,8 @@ const MAX_ATTEMPTS: i64 = 2;
 /// Codex may die while opening a thread because of another thread, so try again once.
 const MAX_STARTS: u32 = 2;
 
+const DELEGATED_IDLE: Duration = Duration::from_secs(5);
+
 pub type Reply<T> = oneshot::Sender<Result<T>>;
 
 pub enum Request {
@@ -373,6 +375,12 @@ impl Actor {
         Ok(w)
     }
 
+    /// Delegated work is rarely picked up again, so do not hold on to its agent.
+    fn idle(&self) -> Duration {
+        let idle = self.config.idle;
+        if self.thread.parent_turn.is_some() { idle.min(DELEGATED_IDLE) } else { idle }
+    }
+
     /// Never waits, because the agent may be waiting for us. A full queue means it is stuck,
     /// and dropping the handle ends it.
     fn tell(&mut self, command: AgentCommand) {
@@ -455,7 +463,7 @@ impl Actor {
                 self.thread.native_id = Some(native_id);
                 self.ready = true;
                 self.starts = 0;
-                self.idle_at = Instant::now() + self.config.idle;
+                self.idle_at = Instant::now() + self.idle();
                 self.next_turn().await
             }
             AgentEvent::TurnStarted { native_id } => {
@@ -489,7 +497,7 @@ impl Actor {
             },
             AgentEvent::TurnEnded { status, error } => {
                 self.end_turn(status, error).await?;
-                self.idle_at = Instant::now() + self.config.idle;
+                self.idle_at = Instant::now() + self.idle();
                 self.next_turn().await
             }
             AgentEvent::Exited { error, gone } => {

@@ -1,6 +1,7 @@
 //! Checks what we send to Codex against its published schema.
 
 use agent_hub::codex::protocol::*;
+use agent_hub::delegation::McpServer;
 use agent_hub::model::{Access, Decision, Provider, Thread};
 use serde_json::Value;
 
@@ -40,6 +41,7 @@ fn requests_match_the_schema() {
     check("ThreadUnsubscribeParams", &unsubscribe("t"));
     check("TurnInterruptParams", &interrupt("t", "u"));
     check("ThreadBackgroundTerminalsCleanParams", &clean_terminals("t"));
+    let mcp = McpServer { command: "hub".into(), args: vec![] };
     for access in [Access::ReadOnly, Access::Workspace, Access::Full] {
         for (native_id, file) in [(None, "ThreadStartParams"), (Some("t".to_owned()), "ThreadResumeParams")] {
             let t = Thread {
@@ -51,10 +53,13 @@ fn requests_match_the_schema() {
                 access,
                 native_id,
                 worktree: None,
+                delegate: false,
+                parent_turn: None,
             };
-            let (_, p) = open_thread(&t);
+            let (_, p) = open_thread(&t, Some(&mcp));
             check(file, &p);
-            for key in ["sandbox", "approvalPolicy"] {
+            assert_eq!(p["approvalsReviewer"], "user");
+            for key in ["sandbox", "approvalPolicy", "approvalsReviewer"] {
                 assert!(allows(file, p[key].as_str().unwrap()), "{file} does not allow {}", p[key]);
             }
         }

@@ -3,6 +3,7 @@
 use super::protocol;
 use super::server::{Codex, Link};
 use crate::agent::{AgentCommand, AgentEvent, AgentHandle, Found};
+use crate::delegation::McpServer;
 use crate::model::{ItemKind, ItemStatus, Thread, TurnStatus};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -43,11 +44,11 @@ struct Session {
     turn: Option<ActiveTurn>,
 }
 
-pub fn spawn(codex: Arc<Codex>, thread: Thread) -> AgentHandle {
+pub fn spawn(codex: Arc<Codex>, thread: Thread, mcp: Option<McpServer>) -> AgentHandle {
     let (commands_tx, commands) = mpsc::channel(64);
     let (events_tx, events) = mpsc::channel(256);
     tokio::spawn(async move {
-        let (error, gone) = run(&codex, thread, commands, &events_tx).await;
+        let (error, gone) = run(&codex, thread, mcp, commands, &events_tx).await;
         let _ = events_tx.send(AgentEvent::Exited { error, gone }).await;
     });
     AgentHandle { commands: commands_tx, events }
@@ -58,12 +59,13 @@ pub fn spawn(codex: Arc<Codex>, thread: Thread) -> AgentHandle {
 async fn run(
     codex: &Codex,
     thread: Thread,
+    mcp: Option<McpServer>,
     mut commands: mpsc::Receiver<AgentCommand>,
     events: &mpsc::Sender<AgentEvent>,
 ) -> (Option<String>, bool) {
     // Opening waits for Codex, so a shutdown must be able to cut it short.
     let mut early = Vec::new();
-    let mut open = Box::pin(Session::open(codex, thread, events.clone()));
+    let mut open = Box::pin(Session::open(codex, thread, mcp, events.clone()));
     let opened = loop {
         tokio::select! {
             r = &mut open => break r,
@@ -132,9 +134,14 @@ async fn look_for(link: &mut Link, native_id: &str, message_id: &str) -> Result<
 }
 
 impl Session {
-    async fn open(codex: &Codex, thread: Thread, events: mpsc::Sender<AgentEvent>) -> Result<Self> {
+    async fn open(
+        codex: &Codex,
+        thread: Thread,
+        mcp: Option<McpServer>,
+        events: mpsc::Sender<AgentEvent>,
+    ) -> Result<Self> {
         let mut link = codex.connect().await?;
-        let (method, params) = protocol::open_thread(&thread);
+        let (method, params) = protocol::open_thread(&thread, mcp.as_ref());
         let mut tries = 0;
         let reply = loop {
             tries += 1;

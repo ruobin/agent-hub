@@ -78,6 +78,8 @@ impl Crash {
             access: Access::Workspace,
             native_id: None,
             worktree: None,
+            delegate: false,
+            parent_turn: None,
         };
         self.client().await.call::<Thread>("thread.new", json!(thread)).await.unwrap().id
     }
@@ -692,4 +694,223 @@ async fn a_worktree_left_by_a_crash_is_reported() {
     let threads: Vec<ThreadSummary> = c.client().await.call("thread.list", json!({})).await.unwrap();
     assert_eq!(threads.len(), 1);
     assert!(c.log("log").iter().any(|l| l.contains("no thread uses")));
+}
+
+/// Plays the agent's part: talks to `hub mcp` as Codex and Claude do.
+struct Mcp {
+    child: tokio::process::Child,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    next: u64,
+}
+
+impl Mcp {
+    async fn new(c: &Crash, thread: &str) -> Self {
+        use tokio::io::AsyncBufReadExt;
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hub"))
+            .args(["mcp", thread, c.dir.path().join("home").to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut mcp = Self { child, lines, next: 0 };
+        let hello = mcp.request("initialize", json!({ "protocolVersion": "2025-11-25" })).await;
+        assert_eq!(hello["protocolVersion"], "2025-11-25");
+        mcp
+    }
+
+    async fn send(&mut self, method: &str, params: serde_json::Value) -> u64 {
+        use tokio::io::AsyncWriteExt;
+        self.next += 1;
+        let msg = json!({ "jsonrpc": "2.0", "id": self.next, "method": method, "params": params });
+        self.child.stdin.as_mut().unwrap().write_all(format!("{msg}\n").as_bytes()).await.unwrap();
+        self.next
+    }
+
+    async fn receive(&mut self) -> serde_json::Value {
+        let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await;
+        serde_json::from_str(&line.expect("no answer").unwrap().unwrap()).unwrap()
+    }
+
+    async fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let id = self.send(method, params).await;
+        let reply = self.receive().await;
+        assert_eq!(reply["id"], id);
+        reply["result"].clone()
+    }
+
+    fn unpack(result: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let text = result["content"][0]["text"].as_str().unwrap();
+        if result["isError"] == true { Err(text.into()) } else { Ok(serde_json::from_str(text).unwrap()) }
+    }
+
+    async fn tool(&mut self, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        Self::unpack(&self.request("tools/call", json!({ "name": name, "arguments": args })).await)
+    }
+}
+
+impl Crash {
+    /// A thread that may delegate, with a turn that goes on until it is stopped.
+    async fn delegating(&mut self, cwd: &std::path::Path, access: &str) -> String {
+        let p = json!({ "id": new_id(), "provider": self.provider, "cwd": cwd, "access": access, "delegate": true });
+        let thread: Thread = self.client().await.call("thread.new", p).await.unwrap();
+        self.thread = thread.id.clone();
+        self.mode("stop halfway");
+        self.send(&new_id()).await.unwrap();
+        // All of it, so that no more events of its own come later.
+        self.until("text", |s| s.items.iter().any(|i| i.text == "first ")).await;
+        thread.id
+    }
+
+    async fn thread(&mut self, id: &str) -> Snapshot {
+        self.client().await.call("thread.watch", json!({ "thread_id": id })).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_agent_delegates_and_reads_the_answers() {
+    let mut c = Crash::new(Provider::Claude, "finish", "").await;
+    let repo = repo(&c);
+    let parent = c.delegating(&repo, "workspace").await;
+    assert!(c.log("args").last().unwrap().contains(&format!("\"mcp\",\"{parent}\"")));
+    c.mode("finish");
+    let mut mcp = Mcp::new(&c, &parent).await;
+    let tools = mcp.request("tools/list", json!({})).await;
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 3);
+
+    let task = |agent: &str, access: &str| json!({ "agent": agent, "task": "do a part", "access": access });
+    let first = mcp.tool("delegate_task", task("claude", "full")).await.unwrap();
+    let second = mcp.tool("delegate_task", task("codex", "read_only")).await.unwrap();
+    // No more access than the parent has.
+    assert_eq!((&first["access"], &second["access"]), (&json!("workspace"), &json!("read_only")));
+    let done = mcp.tool("thread_wait", json!({})).await.unwrap();
+    assert_eq!(done["all_done"], true);
+    for (i, child) in [&first, &second].into_iter().enumerate() {
+        let got = &done["threads"][i];
+        assert_eq!((&got["thread_id"], &got["status"]), (&child["thread_id"], &json!("completed")));
+        assert_eq!(got["answer"], "first second");
+    }
+    // One works on its own branch. The other only reads, and sees the parent's folder.
+    let (a, b) = (first["thread_id"].as_str().unwrap(), second["thread_id"].as_str().unwrap());
+    let (a, b) = (c.thread(a).await, c.thread(b).await);
+    assert_eq!(first["branch"], json!(a.thread.worktree.unwrap().branch));
+    assert_eq!(b.thread.cwd, repo.to_str().unwrap());
+    assert!(a.turns[0].prompt.contains("do a part") && a.turns[0].prompt.contains("commit"));
+    assert!(!b.turns[0].prompt.contains("commit"));
+    assert!(!a.thread.delegate && !b.thread.delegate);
+
+    // The branch is the one it is really on.
+    let dir = PathBuf::from(&a.thread.cwd);
+    git(&dir, &["switch", "-qc", "elsewhere"]);
+    std::fs::write(dir.join("new"), "x").unwrap();
+    let read = mcp.tool("thread_read", json!({ "thread_id": first["thread_id"] })).await.unwrap();
+    assert_eq!((&read["branch"], &read["uncommitted_files"]), (&json!("elsewhere"), &json!(1)));
+    assert_eq!(read["steps"], "first second");
+    let threads: Vec<ThreadSummary> = c.client().await.call("thread.list", json!({})).await.unwrap();
+    assert_eq!(threads.iter().filter(|t| t.parent.as_deref() == Some(parent.as_str())).count(), 2);
+}
+
+#[tokio::test]
+async fn delegation_has_limits_and_a_stop_ends_all_of_it() {
+    let mut c = Crash::new(Provider::Claude, "finish", "").await;
+    let folder = c.dir.path().to_owned();
+    let parent = c.delegating(&folder, "workspace").await;
+    let mut mcp = Mcp::new(&c, &parent).await;
+    let task = json!({ "agent": "claude", "task": "x", "share_folder": true });
+    let e = mcp.tool("delegate_task", json!({ "agent": "claude", "task": "x" })).await.unwrap_err();
+    assert!(e.contains("not a git repository") && e.contains("share_folder"), "{e}");
+    // Sent together, so the limit must count those that are still starting.
+    for _ in 0..6 {
+        mcp.send("tools/call", json!({ "name": "delegate_task", "arguments": task })).await;
+    }
+    let mut results = vec![];
+    for _ in 0..6 {
+        results.push(Mcp::unpack(&mcp.receive().await["result"]));
+    }
+    let children: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|r| r["thread_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(children.len(), 4, "{results:?}");
+    assert!(results.iter().filter_map(|r| r.as_ref().err()).all(|e| e.contains("which is the limit")));
+
+    let some = mcp.tool("thread_wait", json!({ "seconds": 0 })).await.unwrap();
+    assert_eq!((&some["all_done"], some["threads"].as_array().unwrap().len()), (&json!(false), 4));
+    let waiting = mcp.send("tools/call", json!({ "name": "thread_wait", "arguments": {} })).await;
+    c.stop().await;
+    assert_eq!(mcp.receive().await["id"], waiting);
+    for id in &children {
+        assert_eq!(c.thread(id).await.turns[0].status, TurnStatus::Interrupted);
+    }
+    // With its turn over, it can start nothing more.
+    let e = mcp.tool("delegate_task", task.clone()).await.unwrap_err();
+    assert!(e.contains("no turn running"), "{e}");
+
+    // Ten in one turn, even if each is done before the next.
+    c.send(&new_id()).await.unwrap();
+    c.until("the next turn", |s| s.turns.len() == 2 && s.turns[1].status == TurnStatus::Running).await;
+    c.mode("finish");
+    for _ in 0..10 {
+        mcp.tool("delegate_task", task.clone()).await.unwrap();
+        assert_eq!(mcp.tool("thread_wait", json!({})).await.unwrap()["all_done"], true);
+    }
+    assert!(mcp.tool("delegate_task", task).await.unwrap_err().contains("already started 10"));
+}
+
+#[tokio::test]
+async fn only_threads_that_may_delegate_can_and_only_see_their_own() {
+    let mut c = Crash::new(Provider::Claude, "stop halfway", "").await;
+    let folder = c.dir.path().to_owned();
+    let plain = c.thread.clone();
+    c.send(&new_id()).await.unwrap();
+    c.until("text", |s| !s.items.is_empty()).await;
+    let task = json!({ "agent": "claude", "task": "x", "share_folder": true });
+    let mut mcp = Mcp::new(&c, &plain).await;
+    assert!(mcp.tool("delegate_task", task.clone()).await.unwrap_err().contains("may not delegate"));
+
+    let parent = c.delegating(&folder, "workspace").await;
+    let mut mcp = Mcp::new(&c, &parent).await;
+    let child = mcp.tool("delegate_task", task.clone()).await.unwrap();
+    let child = child["thread_id"].as_str().unwrap().to_owned();
+    let mut mcp = Mcp::new(&c, &child).await;
+    assert!(mcp.tool("delegate_task", task).await.unwrap_err().contains("may not delegate"));
+
+    let other = c.delegating(&folder, "workspace").await;
+    let mut mcp = Mcp::new(&c, &other).await;
+    for id in [&child, &plain] {
+        let e = mcp.tool("thread_read", json!({ "thread_id": id })).await.unwrap_err();
+        assert!(e.contains("have not delegated"), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn whoever_watches_a_thread_sees_what_its_delegates_need() {
+    let mut c = Crash::new(Provider::Claude, "finish", "").await;
+    let folder = c.dir.path().to_owned();
+    let parent = c.delegating(&folder, "workspace").await;
+    let mut watcher = c.client().await;
+    watcher.call::<Snapshot>("thread.watch", json!({ "thread_id": parent })).await.unwrap();
+    c.mode("ask");
+    let mut mcp = Mcp::new(&c, &parent).await;
+    let task = json!({ "agent": "claude", "task": "x", "share_folder": true });
+    let child = mcp.tool("delegate_task", task).await.unwrap()["thread_id"].as_str().unwrap().to_owned();
+    let e = watcher.event().await.unwrap();
+    assert!(matches!(e.event, Event::Delegated { thread, task } if thread.id == child && task == "x"));
+    let e = watcher.event().await.unwrap();
+    let Event::Approval { approval } = e.event else { panic!("{e:?}") };
+    assert_eq!((e.thread_id, approval.detail.as_str()), (child.clone(), "rm thing"));
+    let now = mcp.tool("thread_wait", json!({ "seconds": 0 })).await.unwrap();
+    assert_eq!(now["threads"][0]["status"], "waiting for the user's approval");
+    // Someone who starts watching later sees it too.
+    let late = c.thread(&parent).await.delegated;
+    assert_eq!((late.len(), late[0].0.id.as_str(), late[0].1.len()), (1, child.as_str(), 1));
+
+    // After a crash, each is settled by itself.
+    c.crash();
+    c.thread = child;
+    c.over(TurnStatus::Interrupted).await;
+    c.thread = parent;
+    c.over(TurnStatus::Interrupted).await;
 }

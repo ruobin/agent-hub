@@ -8,9 +8,9 @@ or silently repeat work after a crash.
 **In the first version:** Codex threads, streaming output, approvals, stop, resume,
 crash recovery, and a command-line client.
 
-**Added since:** Claude and Git worktrees.
+**Added since:** Claude, Git worktrees and delegation.
 
-**Later:** ACP agents, delegation between agents, a GPUI app.
+**Later:** ACP agents, a GPUI app.
 
 **Not planned:** mobile apps, a relay for remote access, pull request tools, a browser
 UI, Windows. Leaving these out is what keeps the project small.
@@ -124,6 +124,8 @@ Every queue is bounded.
 - Claude has no sandbox. The user's own "allow" rules apply, except in read-only threads. A project's
   `.claude` settings are loaded too, so only open threads in trusted folders.
   Full access is an explicit choice per thread.
+- An agent that may run any command can also run `hub`, and so answer approvals or start threads. Codex's
+  sandbox and Claude's questions guard against that; `--full-access` does not.
 - Never log prompts, output or credentials at the default level. Logins stay with each
   provider's own CLI.
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Each entry takes the database one version further. Never change one that has shipped.
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 7] = [
     "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
@@ -56,6 +56,11 @@ ALTER TABLE process RENAME TO agent_process;
     "ALTER TABLE thread ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex';",
     // Where the thread's own worktree is, as JSON.
     "ALTER TABLE thread ADD COLUMN worktree TEXT;",
+    "
+ALTER TABLE thread ADD COLUMN delegate INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE thread ADD COLUMN parent_turn TEXT REFERENCES turn(id);
+CREATE INDEX thread_by_parent ON thread(parent_turn) WHERE parent_turn IS NOT NULL;
+",
 ];
 
 /// Streamed text is shown at once, but may wait this long to be saved.
@@ -286,7 +291,8 @@ impl Tx<'_> {
     }
 }
 
-const THREAD: &str = "SELECT id, cwd, model, effort, access, native_id, provider, worktree FROM thread";
+const THREAD: &str =
+    "SELECT id, cwd, model, effort, access, native_id, provider, worktree, delegate, parent_turn FROM thread";
 const TURN: &str = "SELECT id, thread_id, prompt, status, native_id, error FROM turn";
 const APPROVAL: &str = "SELECT id, turn_id, kind, detail, reason, status, decision FROM approval";
 
@@ -302,6 +308,8 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         worktree: r.get::<_, Option<String>>(7)?.map(|w| serde_json::from_str(&w)).transpose().map_err(
             |e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, e.into()),
         )?,
+        delegate: r.get(8)?,
+        parent_turn: r.get(9)?,
     })
 }
 
@@ -331,8 +339,9 @@ fn approval_row(r: &Row) -> rusqlite::Result<Approval> {
 pub fn add_thread(db: &Connection, t: &Thread) -> Result<()> {
     let worktree = t.worktree.as_ref().map(serde_json::to_string).transpose()?;
     db.execute(
-        "INSERT INTO thread (id, cwd, model, effort, access, provider, worktree) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![t.id, t.cwd, t.model, t.effort, t.access, t.provider, worktree],
+        "INSERT INTO thread (id, cwd, model, effort, access, provider, worktree, delegate, parent_turn)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![t.id, t.cwd, t.model, t.effort, t.access, t.provider, worktree, t.delegate, t.parent_turn],
     )?;
     Ok(())
 }
@@ -359,6 +368,52 @@ pub fn abandoned_turns(db: &Connection, thread_id: &str) -> Result<Vec<Turn>> {
 pub fn threads_with_open_turns(db: &Connection) -> Result<Vec<String>> {
     let sql = "SELECT DISTINCT thread_id FROM turn WHERE status IN ('queued', 'starting', 'running')";
     Ok(db.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A delegated thread and its latest turn.
+pub struct Child {
+    pub thread: Thread,
+    pub turn: Option<Turn>,
+    pub items: Vec<Item>,
+    pub open_approvals: usize,
+}
+
+/// The threads that a thread delegated to, in one of its turns or in all.
+pub fn children(db: &Connection, parent: &str, turn: Option<&str>) -> Result<Vec<Child>> {
+    let sql = format!(
+        "{THREAD} WHERE parent_turn IN (SELECT id FROM turn WHERE thread_id = ?1)
+         AND (?2 IS NULL OR parent_turn = ?2) ORDER BY seq"
+    );
+    let threads: Vec<Thread> =
+        db.prepare(&sql)?.query_map(params![parent, turn], thread_row)?.collect::<rusqlite::Result<_>>()?;
+    let mut last = db.prepare(&format!("{TURN} WHERE thread_id = ?1 ORDER BY seq DESC LIMIT 1"))?;
+    let read = |thread: Thread| {
+        let turn = last.query_row([&thread.id], turn_row).optional()?;
+        let (items, open_approvals) = match &turn {
+            Some(t) => (items(db, &t.id)?, approvals(db, &t.id)?.len()),
+            None => (vec![], 0),
+        };
+        Ok(Child { thread, turn, items, open_approvals })
+    };
+    threads.into_iter().map(read).collect()
+}
+
+/// The turn that a thread's agent is working on.
+pub fn current_turn(db: &Connection, thread_id: &str) -> Result<Option<String>> {
+    let sql = "SELECT id FROM turn WHERE thread_id = ?1 AND status IN ('starting', 'running')";
+    Ok(db.query_row(sql, [thread_id], |r| r.get(0)).optional()?)
+}
+
+/// How many threads a turn has delegated to.
+pub fn count_delegated(db: &Connection, turn_id: &str) -> Result<u32> {
+    Ok(db.query_row("SELECT count(*) FROM thread WHERE parent_turn = ?1", [turn_id], |r| r.get(0))?)
+}
+
+/// How many delegated threads are at work, whoever started them.
+pub fn running_delegated(db: &Connection) -> Result<u32> {
+    let sql = "SELECT count(DISTINCT thread.id) FROM thread JOIN turn ON turn.thread_id = thread.id
+               WHERE parent_turn IS NOT NULL AND turn.status IN ('queued', 'starting', 'running')";
+    Ok(db.query_row(sql, [], |r| r.get(0))?)
 }
 
 /// Another thread at work in this folder or below it.
@@ -435,7 +490,14 @@ pub fn snapshot(db: &Connection, seq: u64, id: &str, limit: u32) -> Result<Snaps
     let mut turns: Vec<Turn> =
         db.prepare(&sql)?.query_map(params![id, limit], turn_row)?.collect::<rusqlite::Result<_>>()?;
     turns.reverse();
-    let mut snap = Snapshot { seq, thread, turns, items: vec![], approvals: vec![] };
+    let delegated = children(db, id, None)?
+        .into_iter()
+        .filter_map(|c| {
+            let turn = c.turn.filter(|t| !t.status.is_over())?;
+            Some(approvals(db, &turn.id).map(|a| (c.thread, a)))
+        })
+        .collect::<Result<_>>()?;
+    let mut snap = Snapshot { seq, thread, turns, items: vec![], approvals: vec![], delegated };
     for t in &snap.turns {
         snap.items.extend(items(db, &t.id)?);
         snap.approvals.extend(approvals(db, &t.id)?);
@@ -453,12 +515,14 @@ pub fn list(db: &Connection) -> Result<Vec<ThreadSummary>> {
         "SELECT count(*) FROM turn JOIN approval ON approval.turn_id = turn.id
          WHERE turn.thread_id = ?1 AND turn.status = 'running' AND approval.status = 'open'",
     )?;
+    let mut parent = db.prepare("SELECT thread_id FROM turn WHERE id = ?1")?;
     threads
         .into_iter()
         .map(|thread| {
             let last_turn = last.query_row([&thread.id], turn_row).optional()?;
             let open_approvals = open.query_row([&thread.id], |r| r.get(0))?;
-            Ok(ThreadSummary { thread, last_turn, open_approvals })
+            let parent = parent.query_row([&thread.parent_turn], |r| r.get(0)).optional()?;
+            Ok(ThreadSummary { thread, last_turn, open_approvals, parent })
         })
         .collect()
 }

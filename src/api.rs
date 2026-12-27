@@ -1,6 +1,7 @@
 //! The WebSocket API. Clients send `{"id", "method", "params"}` and get `{"id", "result"}` or
 //! `{"id", "error"}`. After `thread.watch` they also get `{"event"}` messages.
 
+use crate::delegation::{MAX_WAIT, Task};
 use crate::hub::Hub;
 use crate::model::*;
 use crate::store;
@@ -14,6 +15,7 @@ use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -147,6 +149,22 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
         ignored: bool,
     }
     #[derive(Deserialize)]
+    struct Delegate {
+        parent: String,
+        task: Task,
+    }
+    #[derive(Deserialize)]
+    struct Wait {
+        parent: String,
+        threads: Option<Vec<String>>,
+        seconds: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    struct ReadChild {
+        parent: String,
+        thread: String,
+    }
+    #[derive(Deserialize)]
     struct Answer {
         approval_id: String,
         decision: Decision,
@@ -171,6 +189,18 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
         "turn.send" => {
             let p: Send = params(p)?;
             json!(hub.send(&p.thread_id, p.turn_id, p.prompt).await?)
+        }
+        "delegate.start" => {
+            let p: Delegate = params(p)?;
+            hub.delegate(p.parent, p.task).await?
+        }
+        "delegate.wait" => {
+            let p: Wait = params(p)?;
+            hub.wait_for_children(&p.parent, p.threads, p.seconds.unwrap_or(MAX_WAIT)).await?
+        }
+        "delegate.read" => {
+            let p: ReadChild = params(p)?;
+            hub.read_child(&p.parent, p.thread).await?
         }
         "approval.answer" => {
             let p: Answer = params(p)?;
@@ -202,12 +232,24 @@ async fn watch(hub: Arc<Hub>, out: mpsc::Sender<String>, call: Call) {
         }
     };
     let seen = snapshot.seq;
+    let mut children: HashSet<String> = snapshot.delegated.iter().map(|(t, _)| t.id.clone()).collect();
     if out.send(json!({ "id": call.id, "result": snapshot }).to_string()).await.is_err() {
         return;
     }
     loop {
         let event = match events.recv().await {
-            Ok(e) if e.thread_id == thread_id && e.seq > seen => e,
+            Ok(e) if e.seq <= seen => continue,
+            Ok(e) if e.thread_id == thread_id => {
+                if let Event::Delegated { thread, .. } = &e.event {
+                    children.insert(thread.id.clone());
+                }
+                e
+            }
+            Ok(e) if children.contains(&e.thread_id) => match &e.event {
+                Event::Approval { .. } => e,
+                Event::Turn { turn } if turn.status.is_over() => e,
+                _ => continue,
+            },
             Ok(_) => continue,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 let lagged = Envelope { seq: 0, thread_id, event: Event::Lagged };

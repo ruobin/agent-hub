@@ -3,7 +3,8 @@
 use super::{ClaudeConfig, history, protocol};
 use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem};
 use crate::child::{AgentProcess, LAST_LINES, Schedule};
-use crate::model::{ItemKind, ItemStatus, Thread, TurnStatus, new_id};
+use crate::delegation::McpServer;
+use crate::model::{Decision, ItemKind, ItemStatus, Thread, TurnStatus, new_id};
 use crate::process;
 use crate::store::Store;
 use anyhow::{Result, anyhow, bail};
@@ -50,6 +51,8 @@ struct Turn {
 struct Session {
     id: String,
     stop_timeout: Duration,
+    /// The user allowed our tools by letting the thread delegate.
+    delegates: bool,
     out: mpsc::Sender<String>,
     events: mpsc::Sender<AgentEvent>,
     ready: bool,
@@ -59,12 +62,20 @@ struct Session {
     look: Schedule,
 }
 
-pub fn spawn(config: ClaudeConfig, store: Store, thread: Thread, has_history: bool) -> AgentHandle {
+pub fn spawn(
+    config: ClaudeConfig,
+    store: Store,
+    thread: Thread,
+    has_history: bool,
+    mcp: Option<McpServer>,
+) -> AgentHandle {
     let (commands_tx, commands) = mpsc::channel(64);
     let (events_tx, events) = mpsc::channel(256);
     tokio::spawn(async move {
-        let (error, gone) = match start(&config, &store, &thread, has_history).await {
-            Ok((id, process)) => run(id, process, config.stop_timeout, commands, &events_tx).await,
+        let (error, gone) = match start(&config, &store, &thread, has_history, mcp.as_ref()).await {
+            Ok((id, process)) => {
+                run(id, process, config.stop_timeout, mcp.is_some(), commands, &events_tx).await
+            }
             // Nothing was asked of it yet, so nothing is running.
             Err(e) => (Some(format!("{e:#}")), true),
         };
@@ -78,6 +89,7 @@ async fn start(
     store: &Store,
     thread: &Thread,
     has_history: bool,
+    mcp: Option<&McpServer>,
 ) -> Result<(String, AgentProcess)> {
     let mut resume = false;
     if let Some(id) = thread.native_id.clone() {
@@ -90,7 +102,7 @@ async fn start(
     // Claude refuses an ID that it has seen, even if it saved no prompt under it.
     let id = thread.native_id.clone().filter(|_| resume).unwrap_or_else(new_id);
     let mut command = Command::new(&config.program);
-    command.args(protocol::args(thread, &id, resume)).current_dir(&thread.cwd);
+    command.args(protocol::args(thread, mcp, &id, resume)).current_dir(&thread.cwd);
     for name in NOT_OURS {
         command.env_remove(name);
     }
@@ -105,12 +117,14 @@ async fn run(
     id: String,
     mut process: AgentProcess,
     stop_timeout: Duration,
+    delegates: bool,
     mut commands: mpsc::Receiver<AgentCommand>,
     events: &mpsc::Sender<AgentEvent>,
 ) -> (Option<String>, bool) {
     let mut session = Session {
         id,
         stop_timeout,
+        delegates,
         out: process.out.clone(),
         events: events.clone(),
         ready: false,
@@ -280,6 +294,9 @@ impl Session {
         if request["subtype"] != "can_use_tool" || !self.turn.as_ref().is_some_and(|t| t.started) {
             tracing::info!("declined Claude's request {}", request["subtype"]);
             return self.write(protocol::refuse(id, request)).await;
+        }
+        if self.delegates && protocol::is_ours(request) {
+            return self.write(protocol::answer(id, request, Decision::Accept)).await;
         }
         let block = json!({ "id": id, "name": request["tool_name"], "input": request["input"] });
         let item = protocol::tool_item(&block)
