@@ -10,6 +10,7 @@ mod usage;
 
 use crate::link::{Ask, Key, Link, News};
 use crate::notices;
+use crate::paint::{self, Painter, Side, Styles};
 use crate::state::{Family, Group, Row, State, group};
 use crate::text::{changes, last_lines, plain, short_path};
 use agent_hub::model::*;
@@ -23,8 +24,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Hsla,
     ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, TestSupportExt as _,
-    Window, actions, div, px, rgb,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledText, Subscription, Task,
+    TestSupportExt as _, Window, actions, div, px, rgb,
 };
 pub use import::Importer;
 pub use map::places;
@@ -52,6 +53,7 @@ pub struct Desk {
     scroller: Entity<MessageScrollerState>,
     /// The agents' messages, laid out as Markdown once they have been on screen.
     texts: HashMap<String, Entity<TextViewState>>,
+    paint: Painter,
     /// Commands, changes and long prompts that show all they have.
     unfolded: HashSet<String>,
     loading_older: bool,
@@ -101,15 +103,18 @@ struct Colors {
     work: Hsla,
     bad: Hsla,
     added: Hsla,
+    added_background: Hsla,
     removed: Hsla,
+    removed_background: Hsla,
 }
 
 fn colors(cx: &App) -> Colors {
-    let [ask, ask_background, work, bad, added, removed] = if cx.theme().is_dark() {
-        [0xffab66, 0x3a2a1c, 0x7db0ff, 0xff8f8f, 0x9ccfff, 0xffb58a]
-    } else {
-        [0xa04a00, 0xfff1e3, 0x1f5fd0, 0xb3261e, 0x1a56b8, 0xa04a00]
-    };
+    let [ask, ask_background, work, bad, added, added_background, removed, removed_background] =
+        if cx.theme().is_dark() {
+            [0xffab66, 0x3a2a1c, 0x7db0ff, 0xff8f8f, 0x9ccfff, 0x1d2c40, 0xffb58a, 0x3a271d]
+        } else {
+            [0xa04a00, 0xfff1e3, 0x1f5fd0, 0xb3261e, 0x1a56b8, 0xe6effc, 0xa04a00, 0xfdeee1]
+        };
     let c = |hex| rgb(hex).into();
     Colors {
         ask: c(ask),
@@ -117,13 +122,16 @@ fn colors(cx: &App) -> Colors {
         work: c(work),
         bad: c(bad),
         added: c(added),
+        added_background: c(added_background),
         removed: c(removed),
+        removed_background: c(removed_background),
     }
 }
 
 /// Puts the app's colours into the toolkit's two themes, so that they stay when the system switches
 /// between light and dark.
 fn set_theme(window: &mut Window, cx: &mut App) {
+    paint::add_names();
     Theme::update(cx, |theme| {
         let light = ["#ffffff", "#f1f1f4", "#f7f7f9", "#d9d9e0", "#1a1a1f", "#5f5f6b"];
         let dark = ["#1b1b1e", "#242428", "#2c2c32", "#3a3a42", "#efeff2", "#a9a9b4"];
@@ -133,7 +141,9 @@ fn set_theme(window: &mut Window, cx: &mut App) {
         ];
         for (config, colors, go) in themes {
             let [background, side, raised, line, ink, quiet] = colors.map(|c| Some(SharedString::from(c)));
-            let c = &mut Rc::make_mut(config).colors;
+            let config = Rc::make_mut(config);
+            config.highlight = Some(paint::palette(config.mode.is_dark()));
+            let c = &mut config.colors;
             c.background = background.clone();
             c.table = background.clone();
             c.popover = background;
@@ -198,6 +208,11 @@ fn mono(cx: &App) -> Div {
     div().font_family(cx.theme().mono_font_family.clone()).text_size(px(12.5)).line_height(px(20.))
 }
 
+/// Code with its colours.
+fn painted(code: impl Into<SharedString>, styles: Styles) -> StyledText {
+    StyledText::new(code).with_highlights(styles)
+}
+
 /// A button that is not the main one.
 fn second(id: impl Into<ElementId>, cx: &App) -> Button {
     Button::new(id).outline().border_1().border_color(cx.theme().border).bg(cx.theme().background)
@@ -253,6 +268,7 @@ impl Desk {
             rows: Vec::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             texts: HashMap::new(),
+            paint: Painter::default(),
             unfolded: HashSet::new(),
             loading_older: false,
             finished_shown: FINISHED,
@@ -391,6 +407,7 @@ impl Desk {
         self.input.update(cx, |input, cx| input.set_value(draft, window, cx));
         self.state.open = None;
         self.texts.clear();
+        self.paint.clear();
         self.unfolded.clear();
         self.loading_older = false;
         self.rows.clear();
@@ -780,6 +797,13 @@ impl Desk {
             _ if item.kind == ItemKind::Agent && open.thread.provider != Provider::Claude => "started".into(),
             _ => "done".into(),
         };
+        let styles = match item.kind {
+            ItemKind::Command => {
+                self.paint.code(format!("{id}/first"), "bash", &title, &cx.theme().highlight_theme)
+            }
+            _ => Styles::new(),
+        };
+        let title = painted(title, styles);
         let shown = self.unfolded.contains(id);
         let key = id.to_owned();
         let line = cx.theme().border;
@@ -818,7 +842,14 @@ impl Desk {
         let c = colors(cx);
         let mut parts = Vec::new();
         if item.kind != ItemKind::Reasoning && item.title.trim().contains('\n') {
-            parts.push(div().text_color(cx.theme().foreground).pb_2().child(plain(&item.title)));
+            let title = plain(&item.title);
+            let styles = match item.kind {
+                ItemKind::Command => {
+                    self.paint.code(format!("{id}/all"), "bash", &title, &cx.theme().highlight_theme)
+                }
+                _ => Styles::new(),
+            };
+            parts.push(div().text_color(cx.theme().foreground).pb_2().child(painted(title, styles)));
         }
         let mut whole = true;
         let text = match (item.kind, open.outputs.get(id)) {
@@ -841,13 +872,25 @@ impl Desk {
             parts.push(div().pb_1().child("Only the end is shown."));
         }
         if item.kind == ItemKind::FileChange {
-            parts.extend(text.lines().map(|l| {
-                let line = div().min_h(px(20.)).child(l.to_owned());
-                match l.as_bytes().first() {
-                    Some(b'+') => line.text_color(c.added),
-                    Some(b'-') => line.text_color(c.removed),
-                    _ => line,
-                }
+            let lines = self.paint.diff(id, &item.title, text, &cx.theme().highlight_theme);
+            parts.extend(lines.into_iter().map(|l| {
+                let (sign, ink, back) = match l.side {
+                    Side::Added => ("+", c.added, Some(c.added_background)),
+                    Side::Removed => ("-", c.removed, Some(c.removed_background)),
+                    _ => ("", c.added, None),
+                };
+                // The tint reaches the edges of the block.
+                h_flex()
+                    .items_start()
+                    .min_h(px(20.))
+                    .mx(px(-14.))
+                    .px(px(14.))
+                    .when_some(back, |d, back| d.bg(back))
+                    .when(l.side != Side::Place, |d| {
+                        d.text_color(cx.theme().foreground)
+                            .child(div().flex_none().w(px(18.)).text_color(ink).child(sign))
+                    })
+                    .child(div().flex_1().min_w_0().child(painted(l.text, l.styles)))
             }));
         } else if !text.is_empty() {
             parts.push(div().child(text.to_owned()));

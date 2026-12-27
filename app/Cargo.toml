@@ -24,7 +24,14 @@ driver = ["gpui-kit/driver"]
 [dependencies]
 agent-hub = { path = ".." }
 anyhow = "1"
-gpui-kit = "1.1"
+# The languages that get colours. Each adds to the size of the app.
+gpui-kit = { version = "1.1", features = [
+    "tree-sitter-bash", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-css", "tree-sitter-diff",
+    "tree-sitter-go", "tree-sitter-html", "tree-sitter-java", "tree-sitter-javascript", "tree-sitter-kotlin",
+    "tree-sitter-markdown", "tree-sitter-php", "tree-sitter-python", "tree-sitter-ruby", "tree-sitter-rust",
+    "tree-sitter-sql", "tree-sitter-swift", "tree-sitter-toml", "tree-sitter-tsx", "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
 nix = { version = "0.32", default-features = false, features = ["process"] }
 serde = "1"
 serde_json = "1"

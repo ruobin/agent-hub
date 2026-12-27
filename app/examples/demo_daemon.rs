@@ -133,6 +133,13 @@ async fn main() {
         | Field | Rule |\n|---|---|\n| title | newest |\n| tags | joined |\n\n\
         See [the docs](https://example.com). ![a picture](https://example.com/a.png)";
     d.item(&turn, Message, "", answer, None).await;
+    let shell =
+        "for f in notes/*.md; do\n  echo \"$f\" # each note\n  wc -l \"$f\" | sort -n > /tmp/out.txt\ndone";
+    d.item(&turn, Command, shell, "", Some(0)).await;
+    let notes = "-# Sync\n+# How sync works\n \n-The newest edit wins.\n+The newest edit wins **for each field**. See `newest` in [merge.rs](src/merge.rs).\n+\n+- title\n+- tags";
+    d.item(&turn, FileChange, "/Users/someone/code/notes-app/docs/sync.md", notes, None).await;
+    let try_it = "To try it:\n\n```bash\ncargo test --lib merge -- --nocapture # only these\nSYNC_URL=\"http://localhost:8080\" npm run dev && open \"$SYNC_URL\"\n```";
+    d.item(&turn, Message, "", try_it, None).await;
     let turn = d.turn(&t, "And what about deleted notes?", Failed, Some("You've hit your usage limit")).await;
     d.item(&turn, Reasoning, "", "The user asks about deletions.", None).await;
 

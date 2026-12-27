@@ -105,6 +105,13 @@ impl Desk {
     ) -> AnyElement {
         let c = colors(cx);
         let key = Key::Answer(a.id.clone());
+        let detail = exact(&a.detail);
+        let styles = match a.kind {
+            ItemKind::Command => {
+                self.paint.code(format!("{}/asked", a.id), "bash", &detail, &cx.theme().highlight_theme)
+            }
+            _ => Styles::new(),
+        };
         let what = if a.kind == ItemKind::Command { "Run a command?" } else { "Allow this?" };
         let what = match place {
             Place::Parent => format!("{}, working for this thread, asks: {what}", agent(t.provider)),
@@ -163,7 +170,7 @@ impl Desk {
                     .py_2()
                     .rounded(px(6.))
                     .bg(cx.theme().background)
-                    .child(exact(&a.detail)),
+                    .child(painted(detail, styles)),
             )
             .children(a.reason.as_ref().map(|r| div().text_size(px(13.)).child(exact(r))))
             .children(self.problems.get(&key).map(|p| div().text_color(c.bad).child(p.clone())))

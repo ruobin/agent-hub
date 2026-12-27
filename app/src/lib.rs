@@ -3,6 +3,7 @@
 pub mod icons;
 pub mod link;
 pub mod notices;
+mod paint;
 pub mod start;
 pub mod state;
 pub mod text;

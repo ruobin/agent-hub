@@ -12,6 +12,9 @@ A native Mac window for the daemon, in Rust with GPUI Kit. The command line stay
   threads it delegated to, unless they are archived, and the provider's own subagents. What those start counts too,
   but only Claude tells.
 - **Conversation,** live. Commands and file changes are one line each, and open on a click.
+- **Colours for code:** code blocks, commands (also in approvals) and changed files, by their language. Added and
+  removed lines have a tint as well. Output of commands, code blocks that name no language, and commands or changes over 60 KB stay
+  plain. The languages are in `app/Cargo.toml`, the colours in `app/src/paint.rs`.
 - **Approvals,** all in one place, and also above the prompt box of the thread they belong to. A parent thread
   shows its children's too. There is no "allow all" button.
 - **New thread,** with agent, model, folder, access, worktree and delegation. Full access carries a warning.
