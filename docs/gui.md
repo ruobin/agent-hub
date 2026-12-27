@@ -59,6 +59,7 @@ A dialog moves the focus to its first button a moment after it opens, so set the
 | Codex | `account/rateLimits/read` | What the plan has. A free plan has one limit, of 30 days |
 | Antigravity | `agy usage --json` | 5 hours and week for Gemini. Other models have limits apart, shown when you point at it |
 
+- The biggest plan comes first and a free one last. Antigravity does not name its plan, so it counts as a usual paid one.
 - A look takes 3 to 8 seconds. The daemon keeps an answer for 2.5 minutes, and a failure for 10.
 - The window asks every 3 minutes while an agent works, and every 10 otherwise, but only while it is in front.
 - After a failure the last numbers stay, paler. The reason shows when you point at them.

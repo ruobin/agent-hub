@@ -28,13 +28,15 @@ pub(crate) struct Known {
 pub(crate) type Cache = tokio::sync::Mutex<[Option<Known>; 3]>;
 
 impl Hub {
-    /// One entry for each installed agent. `fresh` is for a user who asks to look again.
+    /// One entry for each installed agent, the biggest plan first. `fresh` is for a user who asks to look again.
     pub async fn usage(&self, fresh: bool) -> Vec<Usage> {
         let mut known = self.usage.lock().await;
         let [a, b, c] = &mut *known;
         let one = |provider, known| self.look(provider, known, fresh);
         tokio::join!(one(ALL[0], a), one(ALL[1], b), one(ALL[2], c));
-        known.iter().flatten().filter_map(|k| k.usage.clone()).collect()
+        let mut all: Vec<_> = known.iter().flatten().filter_map(|k| k.usage.clone()).collect();
+        all.sort_by_key(|u| std::cmp::Reverse(size(u)));
+        all
     }
 
     async fn look(&self, provider: Provider, known: &mut Option<Known>, fresh: bool) {
@@ -66,6 +68,23 @@ impl Hub {
             }
         };
         *known = Some(Known { usage, failed, at: Instant::now() });
+    }
+}
+
+/// How big a plan is, roughly by its price. The same name can mean different things: Codex's Pro is like
+/// Claude's Max, and its Plus like Claude's Pro.
+fn size(u: &Usage) -> u8 {
+    // Antigravity does not name its plan, and a plan we do not know is probably paid.
+    const USUAL: u8 = 2;
+    let Some(plan) = u.plan.as_ref().map(|p| p.to_lowercase()) else { return USUAL };
+    let has = |names: &[&str]| names.iter().any(|n| plan.contains(n));
+    match u.provider {
+        _ if has(&["free"]) => 0,
+        Provider::Codex if plan == "go" => 1,
+        Provider::Codex if plan.starts_with("pro") => 4,
+        _ if has(&["max", "ultra"]) => 4,
+        _ if has(&["team", "business", "enterprise"]) => 3,
+        _ => USUAL,
     }
 }
 
@@ -184,6 +203,22 @@ mod tests {
 
     fn short(u: Usage) -> Vec<(bool, i64, i64, Option<i64>)> {
         u.limits.iter().map(|l| (l.main, l.minutes, l.used.round() as i64, l.resets_at)).collect()
+    }
+
+    #[test]
+    fn bigger_plans_come_first_and_free_ones_last() {
+        use Provider::*;
+        let size = |provider, plan| size(&usage(provider, plan, vec![]));
+        let order = [
+            size(Codex, Some("free")),
+            size(Codex, Some("go")),
+            size(Antigravity, None),
+            size(Claude, Some("team")),
+            size(Claude, Some("max")),
+        ];
+        assert!(order.is_sorted_by(|a, b| a < b), "{order:?}");
+        assert_eq!(size(Claude, Some("pro")), size(Codex, Some("plus")));
+        assert_eq!(size(Claude, Some("max")), size(Codex, Some("pro")));
     }
 
     // The answers are cut down from real ones of 2026-12-27.
