@@ -312,6 +312,32 @@ pub struct Subagents {
     pub working: u32,
 }
 
+/// How much of an agent's plan is used.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub provider: Provider,
+    pub plan: Option<String>,
+    /// The main ones first, and of those the shortest. None for an account without limits.
+    pub limits: Vec<Limit>,
+    /// 0 if that never worked.
+    pub checked_at: i64,
+    /// Why the last look failed. The limits are then older.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    /// It counts for the provider's own models in general, not only for some.
+    pub main: bool,
+    /// The models it counts for, if the provider says.
+    pub name: Option<String>,
+    /// How long it takes until it starts again: 300 for five hours, 10080 for a week.
+    pub minutes: i64,
+    /// In percent.
+    pub used: f64,
+    pub resets_at: Option<i64>,
+}
+
 /// A conversation that a provider keeps, whoever started it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
@@ -376,7 +402,7 @@ pub fn title(text: &str) -> String {
 
 /// Seconds since 1970, from a time in UTC such as "2026-12-27T06:41:15.304Z".
 pub fn seconds(time: &str) -> Option<i64> {
-    let (date, clock) = time.strip_suffix('Z')?.split_once('T')?;
+    let (date, clock) = time.strip_suffix('Z').or(time.strip_suffix("+00:00"))?.split_once('T')?;
     let mut date = date.splitn(3, '-').map(|n| n.parse::<i64>().ok());
     let (year, month, day) = (date.next()??, date.next()??, date.next()??);
     let mut clock = clock.split('.').next()?.splitn(3, ':').map(|n| n.parse::<i64>().ok());

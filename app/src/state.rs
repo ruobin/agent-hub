@@ -130,7 +130,8 @@ impl State {
             | News::Done { .. }
             | News::Sessions { .. }
             | News::Imported { .. }
-            | News::Graph { .. } => {}
+            | News::Graph { .. }
+            | News::Usage(_) => {}
         }
     }
 

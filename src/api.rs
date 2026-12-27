@@ -227,6 +227,14 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
             let id = params::<ThreadId>(p)?.thread_id;
             json!(hub.store.read(move |db, _| store::graph(db, &id)).await?)
         }
+        "usage.get" => {
+            #[derive(Deserialize)]
+            struct Look {
+                #[serde(default)]
+                fresh: bool,
+            }
+            json!(hub.usage(params::<Look>(p)?.fresh).await)
+        }
         "session.list" => json!(hub.sessions(params(p)?).await?),
         "session.import" => json!(hub.import(params(p)?).await?),
         "hub.stop" => {

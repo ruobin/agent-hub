@@ -103,12 +103,17 @@ async fn start(
     let id = thread.native_id.clone().filter(|_| resume).unwrap_or_else(new_id);
     let mut command = Command::new(&config.program);
     command.args(protocol::args(thread, mcp, &id, resume)).current_dir(&thread.cwd);
-    for name in NOT_OURS {
-        command.env_remove(name);
-    }
+    leave_out(&mut command);
     // Otherwise Claude starts turns by itself when background work ends, and work can outlive its turn.
     command.env("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1").env("CLAUDE_CODE_DISABLE_CRON", "1");
     Ok((id, AgentProcess::start("Claude", command, store, pending()).await?))
+}
+
+/// What a Claude around us has set for itself.
+pub(super) fn leave_out(command: &mut Command) {
+    for name in NOT_OURS {
+        command.env_remove(name);
+    }
 }
 
 /// Runs until asked to shut down or until something breaks. Returns what broke, and whether

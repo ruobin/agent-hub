@@ -140,6 +140,12 @@ impl Fake {
                 reply = json!({ "still_queued": [], "cancelled": [last.lines().last().unwrap()] });
             }
             "interrupt" if self.mode() == "ignore stop" => return,
+            "get_usage" => {
+                self.log("usage", &std::process::id().to_string());
+                let limit = json!({ "utilization": 40, "resets_at": null });
+                let limits = json!({ "five_hour": limit, "seven_day": limit });
+                reply = json!({ "subscription_type": "pro", "rate_limits_available": true, "rate_limits": limits });
+            }
             "interrupt" => say(json!({
                 "type": "result", "subtype": "error_during_execution", "is_error": true,
                 "terminal_reason": "aborted_tools",

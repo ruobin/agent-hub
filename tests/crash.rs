@@ -1184,3 +1184,19 @@ async fn antigravity_sessions_become_threads_once() {
     assert_eq!((snap.turns[2].status, snap.items[1].text.as_str()), (TurnStatus::Completed, "again"));
     assert_eq!(c.log("opened").last().unwrap(), "resume []");
 }
+
+#[tokio::test]
+async fn usage_comes_from_each_agent_and_is_kept_for_a_while() {
+    let mut c = Crash::new(Provider::Claude, "finish", "").await;
+    let mut client = c.client().await;
+    for fresh in [false, true] {
+        let all: Vec<Usage> = client.call("usage.get", json!({ "fresh": fresh })).await.unwrap();
+        let found: Vec<_> = all.iter().map(|u| (u.provider, u.limits.len(), u.error.is_some())).collect();
+        // The pretend Antigravity knows no such command.
+        assert_eq!(found[..2], [(Provider::Claude, 2, false), (Provider::Codex, 0, true)], "{all:?}");
+        assert!(all[1].error.as_ref().unwrap().contains("not signed in"));
+    }
+    assert_eq!(c.log("usage").len(), 1, "asked once for both");
+    let pid: i32 = c.log("usage")[0].parse().unwrap();
+    eventually("Claude to close", async || (!running(pid)).then_some(())).await;
+}

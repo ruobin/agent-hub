@@ -1,5 +1,6 @@
 //! The desktop app: a window that shows what the daemon does. See `docs/gui.md`.
 
+pub mod icons;
 pub mod link;
 pub mod notices;
 pub mod start;

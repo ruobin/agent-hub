@@ -7,8 +7,17 @@ mod session;
 pub use history::{find_prompt, session, sessions};
 pub use session::spawn;
 
-use std::path::PathBuf;
+use crate::child::AgentProcess;
+use crate::model::{Usage, new_id};
+use crate::process;
+use crate::store::Store;
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::process::Command;
+
+const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug)]
 pub struct ClaudeConfig {
@@ -17,4 +26,49 @@ pub struct ClaudeConfig {
     pub config_dir: PathBuf,
     /// How long Claude may take to stop a turn before we stop Claude.
     pub stop_timeout: Duration,
+}
+
+/// Asks a Claude of its own, which gets no prompt and leaves no session.
+pub async fn usage(config: &ClaudeConfig, store: &Store, dir: &Path) -> Result<Usage> {
+    let mut command = Command::new(&config.program);
+    command.args(["-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose"]);
+    // Without the user's hooks and MCP servers, which would only cost time.
+    command.args(["--no-session-persistence", "--strict-mcp-config", "--setting-sources="]);
+    command.args(["--session-id", &new_id()]).current_dir(dir);
+    session::leave_out(&mut command);
+    let mut process = AgentProcess::start("Claude", command, store, std::future::pending()).await?;
+    // Also ends it if nobody waits any more.
+    let (done_tx, done) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let answer = tokio::time::timeout(USAGE_TIMEOUT, ask_usage(&mut process)).await;
+        let answer = answer.unwrap_or_else(|_| Err(anyhow!("Claude did not answer")));
+        let AgentProcess { mut child, mut lines, tracked, last_words, .. } = process;
+        tokio::spawn(async move { while lines.recv().await.is_some() {} });
+        process::terminate(&mut child).await;
+        tracked.stop_rest().await;
+        let answer = match answer {
+            Ok(answer) => Ok(answer),
+            Err(e) => Err(anyhow!(last_words.add_to(format!("{e:#}")).await)),
+        };
+        let _ = done_tx.send(answer);
+    });
+    crate::usage::claude(&done.await??)
+}
+
+async fn ask_usage(process: &mut AgentProcess) -> Result<Value> {
+    for kind in ["initialize", "get_usage"] {
+        let line = protocol::control(kind, json!({ "subtype": kind }));
+        process.out.send(format!("{line}\n")).await.map_err(|_| anyhow!("Claude stopped reading"))?;
+    }
+    while let Some(line) = process.lines.recv().await {
+        let mut line = line?;
+        let answer = &mut line["response"];
+        if answer["request_id"] == "get_usage" {
+            if answer["subtype"] != "success" {
+                bail!("Claude did not tell: {}", answer["error"].as_str().unwrap_or("no reason given"));
+            }
+            return Ok(answer["response"].take());
+        }
+    }
+    bail!("Claude exited")
 }

@@ -95,6 +95,7 @@ pub struct Hub {
     pub(crate) delegating: tokio::sync::Mutex<()>,
     /// Held while a session is imported.
     pub(crate) importing: tokio::sync::Mutex<()>,
+    pub(crate) usage: crate::usage::Cache,
     pub(crate) providers: Arc<Providers>,
     outputs: Outputs,
     actors: Mutex<HashMap<String, mpsc::Sender<Request>>>,
@@ -136,6 +137,7 @@ impl Hub {
             config: Arc::new(config),
             delegating: Default::default(),
             importing: Default::default(),
+            usage: Default::default(),
             providers,
             outputs: Default::default(),
             actors: Mutex::default(),

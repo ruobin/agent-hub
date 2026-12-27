@@ -7,7 +7,7 @@ use crate::claude::{self, ClaudeConfig};
 use crate::codex::{self, Codex};
 use crate::delegation;
 use crate::hub::Config;
-use crate::model::{Provider, Session, Thread};
+use crate::model::{Provider, Session, Thread, Usage};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -81,6 +81,15 @@ impl Providers {
             Provider::Codex => codex::session(&self.codex, id).await,
             Provider::Claude => claude::session(&self.claude, id).await,
             Provider::Antigravity => acp::session(&self.antigravity, &self.store, id, cwd).await,
+        }
+    }
+
+    /// How much of the plan is used. Sends no prompt.
+    pub async fn usage(&self, provider: Provider) -> Result<Usage> {
+        match provider {
+            Provider::Codex => codex::usage(&self.codex).await,
+            Provider::Claude => claude::usage(&self.claude, &self.store, &self.home).await,
+            Provider::Antigravity => acp::usage(&self.antigravity, &self.home).await,
         }
     }
 

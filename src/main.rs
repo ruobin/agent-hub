@@ -114,6 +114,8 @@ enum Command {
         /// The start of its ID is enough
         thread: String,
     },
+    /// Show how much of each agent's plan is used. Sends no prompt
+    Usage,
     /// List threads
     List {
         /// Those that are archived
@@ -318,6 +320,25 @@ async fn run(command: Command) -> Result<ExitCode> {
                 let (indent, title, took) = ("  ".repeat(d), clean(&n.title), took.unwrap_or_default());
                 println!("{indent}[{who}] {title} ({}{took})", n.status.as_str());
                 depth.insert(n.id, d);
+            }
+        }
+        Command::Usage => {
+            let all: Vec<Usage> = hub.call("usage.get", json!({ "fresh": true })).await?;
+            for u in all {
+                println!("{}{}", u.provider.as_str(), u.plan.map(|p| format!(" ({p})")).unwrap_or_default());
+                for l in u.limits {
+                    let window = match l.minutes {
+                        m if m % 1440 == 0 => format!("{} days", m / 1440),
+                        m => format!("{} hours", m / 60),
+                    };
+                    let resets = l.resets_at.map(|at| (at - now()).max(0) / 60);
+                    let resets = resets.map(|m| format!(", resets in {} h {} min", m / 60, m % 60));
+                    let name = l.name.map(|n| format!("  {}", clean(&n))).unwrap_or_default();
+                    println!("  {window:>8}  {:>3.0}%{}{name}", l.used, resets.unwrap_or_default());
+                }
+                if let Some(e) = u.error {
+                    println!("  {}", clean(&e));
+                }
             }
         }
         Command::List { archived } => {

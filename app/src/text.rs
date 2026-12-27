@@ -88,6 +88,16 @@ pub fn short_path(path: &str, cwd: &str) -> String {
     path.split(", ").map(short).collect::<Vec<_>>().join(", ")
 }
 
+/// How long something takes, in its two largest units.
+pub fn span(seconds: i64) -> String {
+    let minutes = (seconds.max(0) + 59) / 60;
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (0, 0, m) => format!("{m} min"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, h, _) => format!("{d} d {h} h"),
+    }
+}
+
 /// How long ago something was, in words.
 pub fn ago(now: i64, at: i64) -> String {
     let some = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });

@@ -16,6 +16,9 @@ A native Mac window for the daemon, in Rust with GPUI Kit. The command line stay
   shows its children's too. There is no "allow all" button.
 - **New thread,** with agent, model, folder, access, worktree and delegation. Full access carries a warning.
 - **Turns with an unknown end** say so, and offer to send the prompt again. The app never does that by itself.
+- **Plan usage,** at the bottom left: for each installed agent, how much of the 5-hour and the weekly limit is used.
+  Blue, orange from 75%, red from 90%. Point at one for all its limits and when they reset, click to check again.
+  See below.
 - **Import:** makes threads of sessions from Claude, Codex or Antigravity. See below.
 - **Map:** a button in the header of any thread that started agents, or was started by one. It shows the whole
   tree: delegated threads of every provider, and their providers' own subagents, with state and time. It
@@ -45,6 +48,21 @@ and times (`thread.graph`). It shows who started whom, not which result went whe
 Codex and Antigravity tell only that a subagent started. Imported subagents have no times.
 
 A dialog moves the focus to its first button a moment after it opens, so set the focus after `open_dialog`.
+
+## Plan usage
+
+`usage.get`, or `hub usage`. We ask each agent's own program, which needs no prompt. We never read a login.
+
+| | How | Shows |
+|---|---|---|
+| Claude | `get_usage`, a request to a `claude` started for it, without hooks and MCP servers | 5 hours and week. Some models have a limit of their own |
+| Codex | `account/rateLimits/read` | What the plan has. A free plan has one limit, of 30 days |
+| Antigravity | `agy usage --json` | 5 hours and week for Gemini. Other models have limits apart, shown when you point at it |
+
+- A look takes 3 to 8 seconds. The daemon keeps an answer for 2.5 minutes, and a failure for 10.
+- The window asks every 3 minutes while an agent works, and every 10 otherwise, but only while it is in front.
+- After a failure the last numbers stay, paler. The reason shows when you point at them.
+- `get_usage` is not documented by Anthropic, so an update may break it.
 
 ## How it works
 
@@ -88,6 +106,7 @@ Added for the app, and usable by any client:
 | `thread.watch` | As before: a thread's latest turns, then every change. `more` says whether there are older turns |
 | `thread.history` | The turns before a given one |
 | `thread.graph` | The map: every thread and subagent in the tree that a thread is part of |
+| `usage.get` | How much of each plan's limits is used. `fresh` looks again unless the answer is under 20 seconds old |
 | `session.list` | A provider's own sessions, the last used first: 200 at most, and how many more there are |
 | `session.import` | Makes a thread of one, or adds the turns it does not have |
 | `item.output` | The end of what a command printed, in order, also while it runs |

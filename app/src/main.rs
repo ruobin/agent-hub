@@ -16,7 +16,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx: &mut App| {
+    gpui_kit::application().with_assets(agent_hub_app::icons::Icons).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         cx.set_app_identity("local.agent-hub", "Agent Hub");
         cx.bind_keys([

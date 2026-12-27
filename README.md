@@ -12,6 +12,7 @@ program, not a port. It is not affiliated with T3 Tools.
   No prompt is lost or repeated silently.
 - **Delegation:** an agent can give work to another, also from another provider.
 - **A map** of which agents started which, live.
+- **Plan usage:** how much of each agent's 5-hour and weekly limits is used.
 - **Import** of sessions that you had with an agent elsewhere.
 
 **Status:** version 0.1, made and tested on one Mac. The agents' protocols can change with any update.
@@ -39,6 +40,7 @@ hub list                                # --archived for the hidden ones
 hub sessions --provider claude words    # what you did with an agent elsewhere
 hub import <session> --provider claude  # make a thread of it, or add what is new
 hub map <thread>                        # which agents started which
+hub usage                               # how much of each plan is used
 hub archive 3f2a                        # hide a finished thread; --undo shows it again
 ```
 
@@ -89,4 +91,5 @@ a few small prompts.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The recordings in `tests/fixtures` have [their own](tests/fixtures/LICENSE).
+MIT, see [LICENSE](LICENSE). The recordings in `tests/fixtures` have [their own](tests/fixtures/LICENSE), and so do the logos in
+`app/icons` ([Lobe Icons](app/icons/LICENSE)). The logos are trademarks of their owners.

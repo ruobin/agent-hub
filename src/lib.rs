@@ -17,4 +17,5 @@ pub mod process;
 pub mod providers;
 pub mod sessions;
 pub mod store;
+pub mod usage;
 pub mod worktree;

@@ -6,6 +6,7 @@ mod import;
 mod map;
 mod new_thread;
 mod prompt;
+mod usage;
 
 use crate::link::{Ask, Key, Link, News};
 use crate::notices;
@@ -79,6 +80,7 @@ pub struct Desk {
     form: Option<Entity<Form>>,
     dialog: Option<DialogId>,
     importer: Option<Entity<Importer>>,
+    plans: usage::Plans,
     /// Shown instead of the conversation.
     map: Option<map::Map>,
     /// Started once by itself. After that the user decides.
@@ -235,6 +237,7 @@ impl Desk {
         let activated = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.seen(cx);
+                this.look_at_plans(window);
             }
         });
         Self::open_from_notices(window, cx);
@@ -266,6 +269,7 @@ impl Desk {
             dialog: None,
             importer: None,
             map: None,
+            plans: usage::Plans::new(window, cx),
             start_tried: false,
             noticed: HashMap::new(),
             introduce: None,
@@ -281,6 +285,7 @@ impl Desk {
         let news = match news {
             News::Sessions { n, result } => return self.found(n, result, cx),
             News::Imported { session, result } => return self.imported(&session, result, window, cx),
+            News::Usage(result) => return self.plans_found(result, cx),
             News::Graph { thread, result } => return self.mapped(&thread, result, cx),
             news => news,
         };
@@ -296,7 +301,11 @@ impl Desk {
         }
         self.notify(&news, window, cx);
         self.daemon_news(&news, cx);
+        let connected = matches!(news, News::Threads(_));
         self.state.apply(news);
+        if connected {
+            self.look_at_plans(window);
+        }
     }
 
     /// Asks the daemon for something, unless that is already on its way.
@@ -561,6 +570,7 @@ impl Desk {
             .border_color(cx.theme().border)
             .child(self.sidebar_top(cx))
             .child(list)
+            .children(self.plans(cx))
             .child(
                 quiet(status, cx)
                     .text_size(px(12.))

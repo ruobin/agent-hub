@@ -120,6 +120,9 @@ fn main() {
             "thread/resume" if fake.history(thread).is_none() => say(missing),
             "thread/resume" => say(json!({ "id": id, "result": { "thread": { "id": thread } } })),
             // Two pages of each, in the mode for looking at old sessions.
+            "account/rateLimits/read" => {
+                say(json!({ "id": id, "error": { "message": "not signed in" } }));
+            }
             "thread/list" => {
                 let first = p["cursor"].is_null();
                 let id_ = if first { "old" } else { "older" };

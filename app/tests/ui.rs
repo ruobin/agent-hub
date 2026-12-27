@@ -95,6 +95,11 @@ impl<'a> App<'a> {
     }
 
     fn asked(&mut self) -> Vec<String> {
+        self.asked_all().into_iter().filter(|a| !a.starts_with("Usage")).collect()
+    }
+
+    /// Also what the window asks for by itself from time to time.
+    fn asked_all(&mut self) -> Vec<String> {
         std::iter::from_fn(|| self.asks.try_recv().ok()).map(|a| format!("{a:?}")).collect()
     }
 
@@ -639,4 +644,23 @@ fn antigravity_starts_with_the_folder_of_the_open_thread(cx: &mut TestAppContext
     assert!(last(&mut app).contains(r#"provider: Antigravity, folder: Some("/w")"#));
     app.click("Codex");
     assert!(last(&mut app).contains("provider: Codex, folder: None"), "it was not the user's choice");
+}
+
+#[gpui_kit::test]
+fn plans_are_asked_for_once_connected_and_on_a_click(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    assert!(app.asked_all().iter().all(|a| !a.starts_with("Usage")));
+    app.list(vec![]);
+    assert!(app.asked_all().contains(&"Usage(false)".into()));
+    app.list(vec![]);
+    assert!(app.asked_all().iter().all(|a| !a.starts_with("Usage")), "one is on its way");
+    let limit = |minutes: i64, used: f64| json!({ "main": true, "name": null, "minutes": minutes, "used": used, "resets_at": null });
+    let plan = |provider: &str, limits: Value| json!({ "provider": provider, "plan": null, "limits": limits, "checked_at": 1, "error": null });
+    let all = json!([plan("claude", json!([limit(300, 40.), limit(10080, 95.)])), plan("codex", json!([]))]);
+    app.send(News::Usage(Ok(serde_json::from_value(all).unwrap())));
+    assert!(app.shows("plan-claude") && app.shows("plan-codex") && !app.shows("plan-antigravity"));
+    app.click("plan-claude");
+    assert_eq!(app.asked_all(), ["Usage(true)"]);
+    app.send(News::Usage(Err("away".into())));
+    assert!(app.shows("plan-claude"), "an error takes nothing away");
 }

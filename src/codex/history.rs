@@ -1,9 +1,9 @@
-//! Codex's own sessions. Codex reads them without starting or changing anything.
+//! Codex's own sessions, and its limits. Codex reads them without starting or changing anything.
 
 use super::protocol;
 use super::server::{Codex, Link};
 use crate::agent::{PastSession, PastTurn};
-use crate::model::{Session, title};
+use crate::model::{Session, Usage, title};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -39,6 +39,13 @@ async fn list(link: &mut Link) -> Result<Vec<Session>> {
             return Ok(all);
         }
     }
+}
+
+pub async fn usage(codex: &Codex) -> Result<Usage> {
+    let mut link = codex.connect().await?;
+    let read = timeout(TIMEOUT, link.call("account/rateLimits/read", json!({}))).await;
+    link.release().await;
+    crate::usage::codex(&read.context("Codex did not answer")??)
 }
 
 fn name(t: &Value) -> Option<&str> {

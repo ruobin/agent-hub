@@ -48,6 +48,8 @@ pub enum Ask {
     },
     /// One after the other.
     Import(Vec<Import>),
+    /// How much of each plan is used. `true` if the user asks to look again.
+    Usage(bool),
     /// Who started whom, around this thread.
     Graph(String),
     /// Follow this thread, instead of the one before.
@@ -63,6 +65,7 @@ pub enum Ask {
 
 #[derive(Debug)]
 pub enum News {
+    Usage(Result<Vec<Usage>, String>),
     Graph {
         thread: String,
         result: Result<Graph, String>,
@@ -155,6 +158,14 @@ async fn run(home: PathBuf, news: mpsc::Sender<News>, mut asks: mpsc::UnboundedR
                     let _ = news.send(News::Sessions { n, result }).await;
                 });
             }
+            Ask::Usage(fresh) => {
+                let (home, news) = (home.clone(), news.clone());
+                tokio::spawn(async move {
+                    let params = serde_json::json!({ "fresh": fresh });
+                    let _ =
+                        news.send(News::Usage(once(&home, "usage.get", params).await.and_then(read))).await;
+                });
+            }
             Ask::Graph(thread) => {
                 let (home, news) = (home.clone(), news.clone());
                 tokio::spawn(async move {
@@ -244,7 +255,7 @@ async fn thread(
                            None => return Ok(()),
                            Some(
                                Ask::Start | Ask::Open(_) | Ask::Do { .. } | Ask::Sessions { .. } | Ask::Import(_)
-        | Ask::Graph(_),
+        | Ask::Usage(_) | Ask::Graph(_),
                            ) => {
                                unreachable!("handled by the caller")
                            }
