@@ -36,7 +36,10 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::action("Quit Agent Hub", Quit),
             ]),
-            Menu::new("File").items([MenuItem::action("New Thread", ui::NewThread)]),
+            Menu::new("File").items([
+                MenuItem::action("New Thread", ui::NewThread),
+                MenuItem::action("Import Session…", ui::ImportSession),
+            ]),
         ]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

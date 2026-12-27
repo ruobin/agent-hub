@@ -130,7 +130,16 @@ pub fn text_id(message: &str, block: u64) -> String {
 
 pub fn text_item(native_id: String, kind: ItemKind, text: Option<String>) -> AgentItem {
     let status = if text.is_some() { ItemStatus::Completed } else { ItemStatus::InProgress };
-    AgentItem { native_id, kind, status, title: String::new(), text, exit_code: None, output: None }
+    AgentItem {
+        native_id,
+        kind,
+        status,
+        title: String::new(),
+        text,
+        exit_code: None,
+        parent: None,
+        output: None,
+    }
 }
 
 fn lines(sign: char, text: &str) -> String {

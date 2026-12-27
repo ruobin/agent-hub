@@ -33,7 +33,7 @@ pub enum FormEvent {
 impl EventEmitter<FormEvent> for Form {}
 
 /// The folder as the daemon wants it.
-fn full(folder: &str) -> PathBuf {
+pub(super) fn full(folder: &str) -> PathBuf {
     let folder = folder.trim();
     match (folder.strip_prefix('~'), std::env::var_os("HOME")) {
         (Some(inside), Some(home)) if inside.is_empty() || inside.starts_with('/') => {
@@ -158,27 +158,29 @@ impl Form {
 
     /// What the agent may do, in words that are true for it.
     fn access_note(&self) -> String {
-        match (self.access, self.provider) {
-            (Access::Full, _) => "It never asks. It can run any command on this Mac.".into(),
-            (Access::ReadOnly, Provider::Codex) => "It can read. It asks before it changes anything.".into(),
-            (Access::ReadOnly, _) => "It asks before every edit and command.".into(),
-            (_, Provider::Codex) => {
-                "It can change files in the folder, and asks before going further.".into()
-            }
-            (_, p) => format!(
-                "It can change files in the folder. There is no sandbox: it asks about the rest, unless your own settings for {} allow it.",
-                agent(p)
-            ),
-        }
+        access_note(self.access, self.provider)
     }
 }
 
-fn choice(name: &'static str, chosen: bool, cx: &App) -> Button {
+pub(super) fn access_note(access: Access, provider: Provider) -> String {
+    match (access, provider) {
+        (Access::Full, _) => "It never asks. It can run any command on this Mac.".into(),
+        (Access::ReadOnly, Provider::Codex) => "It can read. It asks before it changes anything.".into(),
+        (Access::ReadOnly, _) => "It asks before every edit and command.".into(),
+        (_, Provider::Codex) => "It can change files in the folder, and asks before going further.".into(),
+        (_, p) => format!(
+            "It can change files in the folder. There is no sandbox: it asks about the rest, unless your own settings for {} allow it.",
+            agent(p)
+        ),
+    }
+}
+
+pub(super) fn choice(name: &'static str, chosen: bool, cx: &App) -> Button {
     let button = second(name, cx).flex_1().label(name).selected(chosen);
     button.when(chosen, |b| b.border_color(cx.theme().primary).bg(cx.theme().accent).font_semibold())
 }
 
-fn field(name: &'static str, content: impl IntoElement) -> Div {
+pub(super) fn field(name: &'static str, content: impl IntoElement) -> Div {
     v_flex().gap(px(6.)).child(div().font_semibold().child(name)).child(content)
 }
 

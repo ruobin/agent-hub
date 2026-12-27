@@ -1,15 +1,15 @@
 //! Sends each thread to the agent it was created for.
 
 use crate::acp::{self, AcpConfig};
-use crate::agent::{AgentHandle, Found};
+use crate::agent::{AgentHandle, Found, PastSession};
 use crate::child::Leftovers;
 use crate::claude::{self, ClaudeConfig};
 use crate::codex::{self, Codex};
 use crate::delegation;
 use crate::hub::Config;
-use crate::model::{Provider, Thread};
+use crate::model::{Provider, Session, Thread};
 use crate::store::Store;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -60,6 +60,27 @@ impl Providers {
             Provider::Antigravity => {
                 acp::find_prompt(&self.antigravity, &self.store, thread, message_id).await
             }
+        }
+    }
+
+    /// What the provider keeps, whoever started it.
+    pub async fn sessions(&self, provider: Provider, folder: Option<&str>) -> Result<Vec<Session>> {
+        match provider {
+            Provider::Codex => codex::sessions(&self.codex).await,
+            Provider::Claude => claude::sessions(&self.claude).await,
+            Provider::Antigravity => {
+                let folder =
+                    folder.context("choose a folder: Antigravity cannot list all its sessions quickly")?;
+                acp::sessions(&self.antigravity, &self.store, folder).await
+            }
+        }
+    }
+
+    pub async fn session(&self, provider: Provider, id: &str, cwd: &str) -> Result<PastSession> {
+        match provider {
+            Provider::Codex => codex::session(&self.codex, id).await,
+            Provider::Claude => claude::session(&self.claude, id).await,
+            Provider::Antigravity => acp::session(&self.antigravity, &self.store, id, cwd).await,
         }
     }
 

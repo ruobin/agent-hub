@@ -4,13 +4,13 @@ use crate::model::*;
 use crate::process::ProcessId;
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Each entry takes the database one version further. Never change one that has shipped.
-const MIGRATIONS: [&str; 9] = [
+const MIGRATIONS: [&str; 10] = [
     "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
@@ -79,6 +79,11 @@ WHERE kind = 'other' AND (title = 'Agent' OR title LIKE 'Agent: %')
 UPDATE item SET kind = 'agent' WHERE kind = 'other' AND title = 'Run invoke_subagent'
   AND turn_id IN (SELECT turn.id FROM turn JOIN thread ON thread.id = thread_id WHERE provider = 'antigravity');
 CREATE INDEX item_agent ON item(turn_id) WHERE kind = 'agent';
+",
+    "
+ALTER TABLE item ADD COLUMN parent TEXT;
+ALTER TABLE item ADD COLUMN started_at INTEGER;
+ALTER TABLE item ADD COLUMN ended_at INTEGER;
 ",
 ];
 
@@ -262,6 +267,14 @@ impl Tx<'_> {
         self.events.push((thread_id.to_owned(), event));
     }
 
+    /// Without telling clients about each thing that `f` saves. They hear of the thread's new summary.
+    pub fn quietly<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = self.events.len();
+        let out = f(self);
+        self.events.truncate(before);
+        out
+    }
+
     pub fn add_thread(&mut self, t: &Thread) -> Result<()> {
         let worktree = t.worktree.as_ref().map(serde_json::to_string).transpose()?;
         self.db.execute(
@@ -323,10 +336,25 @@ impl Tx<'_> {
     /// Saves the item. Once it is over, its text is final and the chunks go.
     pub fn save_item(&mut self, thread_id: &str, i: &Item) -> Result<()> {
         self.db.execute(
-            "INSERT INTO item (id, turn_id, native_id, kind, status, title, text, exit_code, output_file)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT (id) DO UPDATE SET status = ?5, title = ?6, text = ?7, exit_code = ?8, output_file = ?9",
-            params![i.id, i.turn_id, i.native_id, i.kind, i.status, i.title, i.text, i.exit_code, i.output_file],
+            "INSERT INTO item (id, turn_id, native_id, kind, status, title, text, exit_code, output_file, parent,
+                               started_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT (id) DO UPDATE SET status = ?5, title = ?6, text = ?7, exit_code = ?8, output_file = ?9,
+               ended_at = ?12",
+            params![
+                i.id,
+                i.turn_id,
+                i.native_id,
+                i.kind,
+                i.status,
+                i.title,
+                i.text,
+                i.exit_code,
+                i.output_file,
+                i.parent,
+                i.started_at,
+                i.ended_at
+            ],
         )?;
         if i.status != ItemStatus::InProgress {
             self.db.execute("DELETE FROM item_chunk WHERE item_id = ?1", [&i.id])?;
@@ -355,6 +383,7 @@ impl Tx<'_> {
         for mut item in items(&self.db, &turn.id)? {
             if item.status == ItemStatus::InProgress {
                 item.status = ItemStatus::Interrupted;
+                item.ended_at = item.started_at.map(|_| now());
                 self.save_item(&turn.thread_id, &item)?;
             }
         }
@@ -516,7 +545,7 @@ pub fn items(db: &Connection, turn_id: &str) -> Result<Vec<Item>> {
     let mut q = db.prepare_cached(
         "SELECT id, turn_id, native_id, kind, status, title,
                 text || coalesce((SELECT group_concat(text, '' ORDER BY seq) FROM item_chunk WHERE item_id = item.id), ''),
-                exit_code, output_file
+                exit_code, output_file, parent, started_at, ended_at
          FROM item WHERE turn_id = ?1 ORDER BY seq",
     )?;
     let rows = q.query_map([turn_id], |r| {
@@ -530,6 +559,9 @@ pub fn items(db: &Connection, turn_id: &str) -> Result<Vec<Item>> {
             text: r.get(6)?,
             exit_code: r.get(7)?,
             output_file: r.get(8)?,
+            parent: r.get(9)?,
+            started_at: r.get(10)?,
+            ended_at: r.get(11)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -644,6 +676,135 @@ pub fn summary(db: &Connection, id: &str) -> Result<ThreadSummary> {
     })
 }
 
+/// Who started whom, from the thread that nobody delegated down to all that came of it.
+pub fn graph(db: &Connection, thread_id: &str) -> Result<Graph> {
+    let mut root = thread_id.to_owned();
+    let above = "SELECT turn.thread_id FROM thread JOIN turn ON turn.id = parent_turn WHERE thread.id = ?1";
+    while let Some(parent) = db.query_row(above, [&root], |r| r.get(0)).optional()? {
+        root = parent;
+    }
+    let mut graph = Graph { nodes: Vec::new() };
+    // A thread, and the node that started it.
+    let mut open = vec![(root, None)];
+    while let Some((id, parent)) = open.pop() {
+        open.extend(add_thread(db, &mut graph.nodes, &id, parent)?);
+    }
+    Ok(graph)
+}
+
+/// Adds a thread and its provider's subagents. Returns the threads that it delegated to.
+fn add_thread(
+    db: &Connection,
+    nodes: &mut Vec<Node>,
+    id: &str,
+    parent: Option<String>,
+) -> Result<Vec<(String, Option<String>)>> {
+    let s = summary(db, id)?;
+    let turns = turns(db, id)?;
+    let status = match s.status {
+        _ if !s.approvals.is_empty() => NodeStatus::NeedsYou,
+        Some(status) => turn_status(status),
+        None => NodeStatus::Waiting,
+    };
+    let provider = s.thread.provider;
+    nodes.push(Node {
+        id: id.to_owned(),
+        parent,
+        kind: NodeKind::Thread,
+        thread: id.to_owned(),
+        provider,
+        title: s.title,
+        status,
+        started_at: turns.first().map(|t| t.created_at).filter(|at| *at > 0),
+        ended_at: turns.last().and_then(|t| t.ended_at).filter(|_| s.status.is_some_and(|s| s.is_over())),
+    });
+    // One that the user did not allow never started.
+    let mut agents = db.prepare_cached(
+        "SELECT id, native_id, parent, title, status, started_at, ended_at FROM item
+         WHERE turn_id = ?1 AND kind = 'agent' AND status <> 'declined' ORDER BY seq",
+    )?;
+    let mut delegated = db.prepare_cached("SELECT id FROM thread WHERE parent_turn = ?1 ORDER BY seq")?;
+    let mut busy = Vec::new();
+    for turn in turns {
+        let agents: Vec<(Node, String, Option<String>)> = agents
+            .query_map([&turn.id], |r| {
+                let node = Node {
+                    id: r.get(0)?,
+                    parent: None,
+                    kind: NodeKind::Agent,
+                    thread: id.to_owned(),
+                    provider,
+                    title: title(&r.get::<_, String>(3)?),
+                    status: agent_status(provider, r.get(4)?),
+                    started_at: r.get(5)?,
+                    ended_at: r.get(6)?,
+                };
+                Ok((node, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let threads: Vec<String> =
+            delegated.query_map([&turn.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if !agents.is_empty() || !threads.is_empty() {
+            busy.push((turn, agents, threads));
+        }
+    }
+    let several = busy.len() > 1;
+    let mut children = Vec::new();
+    for (turn, agents, threads) in busy {
+        let from = if several { turn.id.clone() } else { id.to_owned() };
+        if several {
+            nodes.push(Node {
+                id: turn.id,
+                parent: Some(id.to_owned()),
+                kind: NodeKind::Turn,
+                thread: id.to_owned(),
+                provider,
+                title: title(&turn.prompt),
+                status: turn_status(turn.status),
+                started_at: Some(turn.created_at).filter(|at| *at > 0),
+                ended_at: turn.ended_at,
+            });
+        }
+        let mut ids = HashMap::new();
+        for (mut node, native_id, parent) in agents {
+            // Its parent came first, or else is not known.
+            let parent = parent.and_then(|p| ids.get(&p).cloned());
+            node.parent = Some(parent.unwrap_or_else(|| from.clone()));
+            if node.status == NodeStatus::Started {
+                node.ended_at = None;
+            }
+            ids.insert(native_id, node.id.clone());
+            nodes.push(node);
+        }
+        children.extend(threads.into_iter().map(|t| (t, Some(from.clone()))));
+    }
+    // The last one is taken first.
+    children.reverse();
+    Ok(children)
+}
+
+fn turn_status(status: TurnStatus) -> NodeStatus {
+    match status {
+        TurnStatus::Queued => NodeStatus::Waiting,
+        TurnStatus::Starting | TurnStatus::Running => NodeStatus::Working,
+        TurnStatus::Completed => NodeStatus::Done,
+        TurnStatus::Failed => NodeStatus::Failed,
+        TurnStatus::Interrupted => NodeStatus::Stopped,
+        TurnStatus::NeedsReview => NodeStatus::Unclear,
+    }
+}
+
+fn agent_status(provider: Provider, status: ItemStatus) -> NodeStatus {
+    match status {
+        ItemStatus::Failed => NodeStatus::Failed,
+        // The others do not tell when it ends.
+        _ if provider != Provider::Claude => NodeStatus::Started,
+        ItemStatus::InProgress => NodeStatus::Working,
+        ItemStatus::Completed => NodeStatus::Done,
+        ItemStatus::Interrupted | ItemStatus::Declined => NodeStatus::Stopped,
+    }
+}
+
 /// The threads that are archived, or those that are not.
 pub fn list(db: &Connection, archived: bool) -> Result<Vec<ThreadSummary>> {
     let ids: Vec<String> = db
@@ -651,6 +812,21 @@ pub fn list(db: &Connection, archived: bool) -> Result<Vec<ThreadSummary>> {
         .query_map([archived], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     ids.iter().map(|id| summary(db, id)).collect()
+}
+
+/// The threads that have a session of this provider, by its ID.
+pub fn by_session(db: &Connection, provider: Provider) -> Result<HashMap<String, String>> {
+    let sql = "SELECT native_id, id FROM thread WHERE provider = ?1 AND native_id IS NOT NULL ORDER BY seq";
+    let rows = db
+        .prepare(sql)?
+        .query_map([provider], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+pub fn turns(db: &Connection, thread_id: &str) -> Result<Vec<Turn>> {
+    let sql = format!("{TURN} WHERE thread_id = ?1 ORDER BY seq");
+    Ok(db.prepare(&sql)?.query_map([thread_id], turn_row)?.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn worktrees(db: &Connection) -> Result<Vec<Worktree>> {
@@ -741,5 +917,44 @@ mod tests {
         assert_eq!(titles, ["Fix it", "Review it", ""]);
         assert!(list.iter().all(|t| t.updated_at >= t.created_at && t.created_at > 0));
         assert_eq!((list[1].parent.as_deref(), list[2].status), (Some("a"), None));
+    }
+
+    #[test]
+    fn the_graph_is_the_whole_tree_from_any_of_its_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        drop(Store::open(&path).unwrap());
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "INSERT INTO thread (id, cwd, access, provider) VALUES ('a', '/', 'full', 'claude');
+             INSERT INTO turn (id, thread_id, prompt, status) VALUES
+               ('a1', 'a', 'first', 'completed'), ('a2', 'a', 'alone', 'completed'), ('a3', 'a', 'third', 'running');
+             INSERT INTO item (id, turn_id, native_id, kind, status, title, text) VALUES
+               ('i', 'a1', 'i', 'agent', 'completed', 'helper', ''),
+               ('no', 'a1', 'no', 'agent', 'declined', 'refused', '');
+             INSERT INTO thread (id, cwd, access, provider, parent_turn) VALUES
+               ('b', '/', 'full', 'codex', 'a1'), ('c', '/', 'full', 'codex', 'a3');
+             INSERT INTO turn (id, thread_id, prompt, status) VALUES ('b1', 'b', 'review', 'failed');
+             INSERT INTO item (id, turn_id, native_id, kind, status, title, text) VALUES
+               ('j', 'b1', 'j', 'agent', 'completed', 'its own', '');",
+        )
+        .unwrap();
+        for from in ["a", "b", "c"] {
+            let nodes = graph(&db, from).unwrap().nodes;
+            let all: Vec<_> = nodes.iter().map(|n| (n.id.as_str(), n.parent.as_deref(), n.status)).collect();
+            use NodeStatus::*;
+            let want = [
+                ("a", None, Working),
+                // Only the prompts that started something.
+                ("a1", Some("a"), Done),
+                ("i", Some("a1"), Done),
+                ("a3", Some("a"), Working),
+                ("b", Some("a1"), Failed),
+                // Codex does not tell how it went on.
+                ("j", Some("b"), Started),
+                ("c", Some("a3"), Waiting),
+            ];
+            assert_eq!(all, want);
+        }
     }
 }

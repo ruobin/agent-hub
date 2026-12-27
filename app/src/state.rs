@@ -126,7 +126,11 @@ impl State {
                     open.outputs.insert(item_id, Output { seq: u64::MAX, text, whole: true });
                 }
             }
-            News::NoOlder | News::Done { .. } => {}
+            News::NoOlder
+            | News::Done { .. }
+            | News::Sessions { .. }
+            | News::Imported { .. }
+            | News::Graph { .. } => {}
         }
     }
 
@@ -228,6 +232,10 @@ pub fn origin(t: &Thread) -> String {
 
 /// Some agents send empty thoughts and messages.
 fn shows(item: &Item) -> bool {
+    // What subagents start is on the map.
+    if item.parent.is_some() {
+        return false;
+    }
     !matches!(item.kind, ItemKind::Message | ItemKind::Reasoning) || !item.text.trim().is_empty()
 }
 

@@ -1044,8 +1044,143 @@ async fn subagents_are_counted_while_they_work_and_after() {
             }
         }
     };
-    until(Subagents { total: 2, working: 2 }).await;
-    until(Subagents { total: 2, working: 1 }).await;
+    until(Subagents { total: 3, working: 3 }).await;
+    until(Subagents { total: 3, working: 2 }).await;
+    let graph: Graph = c.client().await.call("thread.graph", json!({ "thread_id": c.thread })).await.unwrap();
+    let nodes: Vec<_> = graph.nodes.iter().map(|n| (n.title.as_str(), n.status)).collect();
+    use NodeStatus::*;
+    assert_eq!(nodes[1..], [("one", Done), ("two", Working), ("three", Working)]);
+    let parents: Vec<_> = graph.nodes.iter().map(|n| n.parent.as_ref()).collect();
+    let id = |n: usize| Some(&graph.nodes[n].id);
+    assert_eq!(parents, [None, id(0), id(0), id(2)]);
+    assert!(graph.nodes[1].ended_at.is_some() && graph.nodes[2].ended_at.is_none());
     c.stop().await;
-    until(Subagents { total: 2, working: 0 }).await;
+    until(Subagents { total: 3, working: 0 }).await;
+}
+
+fn import(provider: Provider, cwd: &std::path::Path, access: Access) -> serde_json::Value {
+    json!({ "provider": provider, "session": "old", "cwd": cwd, "access": access })
+}
+
+/// Imports the session "old", and gives the new thread's ID and how many turns were added.
+async fn imported(c: &mut Crash, access: Access) -> anyhow::Result<Imported> {
+    let params = import(c.provider, c.dir.path(), access);
+    c.client().await.call("session.import", params).await
+}
+
+async fn sessions(c: &mut Crash, query: serde_json::Value) -> Vec<Session> {
+    c.client().await.call::<Sessions>("session.list", query).await.unwrap().sessions
+}
+
+#[tokio::test]
+async fn claude_sessions_become_threads_and_go_on() {
+    let mut c = Crash::new(Provider::Claude, "finish", "").await;
+    let folder = c.dir.path().join("projects/some-folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let cwd = c.dir.path().to_str().unwrap().to_owned();
+    let user = |id: &str, entry: &str| {
+        json!({ "type": "user", "uuid": id, "cwd": cwd, "entrypoint": entry, "timestamp": "2026-01-02T03:04:05.000Z",
+            "message": { "content": format!("Fix {id}") } })
+    };
+    let said = json!({ "type": "assistant", "timestamp": "2026-01-02T03:04:15.000Z",
+        "message": { "id": "m", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "fixed" }] } });
+    std::fs::write(folder.join("old.jsonl"), format!("{}\n{said}\n", user("one", "cli"))).unwrap();
+    std::fs::write(folder.join("robot.jsonl"), format!("{}\n{said}\n", user("x", "sdk-cli"))).unwrap();
+
+    let found = sessions(&mut c, json!({ "provider": "claude" })).await;
+    assert_eq!(
+        found.iter().map(|s| (s.id.as_str(), s.title.as_str())).collect::<Vec<_>>(),
+        [("old", "Fix one")]
+    );
+    assert_eq!(sessions(&mut c, json!({ "provider": "claude", "scripted": true })).await.len(), 2);
+    assert!(sessions(&mut c, json!({ "provider": "claude", "text": "other" })).await.is_empty());
+    assert!(
+        sessions(&mut c, json!({ "provider": "claude", "folder": format!("{cwd}/sub") })).await.is_empty()
+    );
+
+    let first = imported(&mut c, Access::ReadOnly).await.unwrap();
+    assert_eq!((first.turns, first.thread.access), (1, Access::ReadOnly));
+    c.thread = first.thread.id.clone();
+    let snap = c.snapshot().await;
+    assert_eq!((snap.turns[0].prompt.as_str(), snap.items[0].text.as_str()), ("Fix one", "fixed"));
+    assert_eq!(snap.turns[0].ended_at, Some(snap.turns[0].created_at + 10));
+    let here = sessions(&mut c, json!({ "provider": "claude" })).await;
+    assert_eq!(here[0].thread.as_ref(), Some(&c.thread));
+
+    // It goes on here, and then somewhere else.
+    c.send(&new_id()).await.unwrap();
+    c.until("the next turn", |s| s.turns.len() == 2 && s.turns[1].status == TurnStatus::Completed).await;
+    assert!(c.log("args").last().unwrap().contains("--resume old"));
+    let mut file = std::fs::File::options().append(true).open(folder.join("old.jsonl")).unwrap();
+    use std::io::Write;
+    writeln!(file, "{}\n{said}", user("two", "cli")).unwrap();
+    for added in [1, 0] {
+        let again = imported(&mut c, Access::Full).await.unwrap();
+        assert_eq!(
+            (again.turns, &again.thread.id, again.thread.access),
+            (added, &c.thread, Access::ReadOnly)
+        );
+    }
+    let prompts: Vec<_> = c.snapshot().await.turns.into_iter().map(|t| t.prompt).collect();
+    assert_eq!(prompts, ["Fix one", "do it", "Fix two"]);
+
+    // Not while it works.
+    c.mode("stop halfway");
+    c.send(&new_id()).await.unwrap();
+    c.until("the text", |s| s.turns.len() == 4 && s.turns[3].status == TurnStatus::Running).await;
+    assert!(imported(&mut c, Access::Full).await.unwrap_err().to_string().contains("working"));
+    assert_eq!(c.snapshot().await.turns[3].status, TurnStatus::Running);
+}
+
+#[tokio::test]
+async fn codex_sessions_become_threads_and_go_on() {
+    let mut c = Crash::new(Provider::Codex, "import", "").await;
+    let turn = |id: &str| {
+        let prompt = json!({ "type": "userMessage", "id": "u", "content": [{ "type": "text", "text": id }] });
+        let command = json!({ "type": "commandExecution", "id": "c", "command": "ls", "status": "completed",
+            "exitCode": 0, "aggregatedOutput": "a file" });
+        json!({ "id": id, "status": "completed", "startedAt": 5, "completedAt": 9, "items": [prompt, command, command] })
+    };
+    std::fs::write(c.dir.path().join("old.json"), json!([turn("one"), turn("two")]).to_string()).unwrap();
+    let found = sessions(&mut c, json!({ "provider": "codex" })).await;
+    assert_eq!(found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["old", "older"]);
+    let done = imported(&mut c, Access::Workspace).await.unwrap();
+    assert_eq!(
+        (done.turns, done.thread.title.as_deref(), done.thread.cwd.as_str()),
+        (2, Some("Fixes"), "/w")
+    );
+    c.thread = done.thread.id;
+    let snap = c.snapshot().await;
+    assert_eq!((snap.turns[1].prompt.as_str(), snap.items.len()), ("two", 4), "{:?}", snap.items);
+    let output = json!({ "item_id": snap.items[0].id, "bytes": 100 });
+    let output = c.client().await.call::<serde_json::Value>("item.output", output).await.unwrap();
+    assert!(output.to_string().contains("a file"), "{output}");
+    assert_eq!(imported(&mut c, Access::Workspace).await.unwrap().turns, 0);
+}
+
+#[tokio::test]
+async fn antigravity_sessions_become_threads_once() {
+    let mut c = Crash::new(Provider::Antigravity, "finish", "").await;
+    let chunk = |kind: &str, text: &str| {
+        json!({ "sessionUpdate": kind, "messageId": text, "content": { "type": "text", "text": text } })
+            .to_string()
+    };
+    let (user, said) = ("user_message_chunk", "agent_message_chunk");
+    let lines = [chunk(user, "one"), chunk(said, "fixed"), chunk(user, "two"), chunk(said, "again")];
+    std::fs::write(c.dir.path().join("session-old"), "").unwrap();
+    std::fs::write(c.dir.path().join("thread-old"), lines.join("\n")).unwrap();
+    let e = c.client().await.call::<Sessions>("session.list", json!({ "provider": "antigravity" })).await;
+    assert!(e.unwrap_err().to_string().contains("choose a folder"));
+    let query = json!({ "provider": "antigravity", "folder": c.dir.path() });
+    assert_eq!(sessions(&mut c, query).await[0].title, "Fix it");
+
+    assert!(imported(&mut c, Access::ReadOnly).await.unwrap_err().to_string().contains("read-only"));
+    let done = imported(&mut c, Access::Workspace).await.unwrap();
+    assert_eq!((done.turns, done.thread.title.as_deref()), (2, Some("Fix it")));
+    assert!(imported(&mut c, Access::Workspace).await.unwrap_err().to_string().contains("already here"));
+    c.thread = done.thread.id;
+    c.send(&new_id()).await.unwrap();
+    let snap = c.until("the next turn", |s| s.turns.len() == 3 && s.turns[2].status.is_over()).await;
+    assert_eq!((snap.turns[2].status, snap.items[1].text.as_str()), (TurnStatus::Completed, "again"));
+    assert_eq!(c.log("opened").last().unwrap(), "resume []");
 }

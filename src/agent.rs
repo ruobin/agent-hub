@@ -67,6 +67,8 @@ pub struct AgentItem {
     /// All of it. `None` only while it is still arriving as deltas.
     pub text: Option<String>,
     pub exit_code: Option<i64>,
+    /// The native ID of the subagent that did this, if it was not the agent itself.
+    pub parent: Option<String>,
     /// A command's full output, for agents that do not stream it.
     pub output: Option<String>,
 }
@@ -82,6 +84,26 @@ pub enum Found {
     /// The agent knows the thread but not the prompt.
     NoPrompt,
     NoThread,
+}
+
+/// A turn of a session that somebody else ran.
+#[derive(Debug)]
+pub struct PastTurn {
+    pub native_id: String,
+    pub prompt: String,
+    pub created_at: i64,
+    pub ended_at: i64,
+    pub status: TurnStatus,
+    pub error: Option<String>,
+    pub items: Vec<AgentItem>,
+}
+
+#[derive(Debug)]
+pub struct PastSession {
+    /// Where to continue it.
+    pub cwd: String,
+    pub title: Option<String>,
+    pub turns: Vec<PastTurn>,
 }
 
 pub struct AgentHandle {

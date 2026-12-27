@@ -146,6 +146,11 @@ impl Fake {
                 self.log("opened", &format!("resume {}", params["mcpServers"]));
                 json!({})
             }
+            "session/list" => {
+                let row = json!({ "sessionId": "old", "cwd": params["cwd"], "title": "Fix it",
+                    "updatedAt": "2026-01-02T03:04:05Z" });
+                json!({ "sessions": [row] })
+            }
             "session/load" if !known => return fail(-32002, "Session not found"),
             "session/load" if self.mode() == "unreadable" => return fail(-32603, "the history is damaged"),
             "session/load" => {

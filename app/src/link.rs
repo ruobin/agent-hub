@@ -41,6 +41,15 @@ pub enum Ask {
         method: &'static str,
         params: Value,
     },
+    /// Look for sessions. Only the answer to the latest `n` counts.
+    Sessions {
+        n: u64,
+        query: SessionQuery,
+    },
+    /// One after the other.
+    Import(Vec<Import>),
+    /// Who started whom, around this thread.
+    Graph(String),
     /// Follow this thread, instead of the one before.
     Open(String),
     Older {
@@ -54,6 +63,18 @@ pub enum Ask {
 
 #[derive(Debug)]
 pub enum News {
+    Graph {
+        thread: String,
+        result: Result<Graph, String>,
+    },
+    Sessions {
+        n: u64,
+        result: Result<Sessions, String>,
+    },
+    Imported {
+        session: String,
+        result: Result<Imported, String>,
+    },
     /// If the connection was lost, an error does not mean that nothing happened.
     Done {
         key: Key,
@@ -123,9 +144,33 @@ async fn run(home: PathBuf, news: mpsc::Sender<News>, mut asks: mpsc::UnboundedR
             Ask::Do { key, method, params } => {
                 let (home, news) = (home.clone(), news.clone());
                 tokio::spawn(async move {
-                    let done = async { Client::connect(&home).await?.call::<Value>(method, params).await };
-                    let result = done.await.map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let result = once(&home, method, params).await.map(|_| ());
                     let _ = news.send(News::Done { key, result }).await;
+                });
+            }
+            Ask::Sessions { n, query } => {
+                let (home, news) = (home.clone(), news.clone());
+                tokio::spawn(async move {
+                    let result = once(&home, "session.list", serde_json::json!(query)).await.and_then(read);
+                    let _ = news.send(News::Sessions { n, result }).await;
+                });
+            }
+            Ask::Graph(thread) => {
+                let (home, news) = (home.clone(), news.clone());
+                tokio::spawn(async move {
+                    let params = serde_json::json!({ "thread_id": thread });
+                    let result = once(&home, "thread.graph", params).await.and_then(read);
+                    let _ = news.send(News::Graph { thread, result }).await;
+                });
+            }
+            Ask::Import(all) => {
+                let (home, news) = (home.clone(), news.clone());
+                tokio::spawn(async move {
+                    for import in all {
+                        let result =
+                            once(&home, "session.import", serde_json::json!(import)).await.and_then(read);
+                        let _ = news.send(News::Imported { session: import.session, result }).await;
+                    }
                 });
             }
             Ask::Open(id) => {
@@ -149,6 +194,16 @@ async fn run(home: PathBuf, news: mpsc::Sender<News>, mut asks: mpsc::UnboundedR
             }
         }
     }
+}
+
+fn read<T: serde::de::DeserializeOwned>(answer: Value) -> Result<T, String> {
+    serde_json::from_value(answer).map_err(|e| format!("the daemon sent something else: {e}"))
+}
+
+/// One request on a connection of its own.
+async fn once(home: &Path, method: &str, params: Value) -> Result<Value, String> {
+    let done = async { Client::connect(home).await?.call(method, params).await };
+    done.await.map_err(|e| format!("{e:#}"))
 }
 
 async fn list(home: &Path, news: &mpsc::Sender<News>) -> Result<std::convert::Infallible> {
@@ -177,34 +232,39 @@ async fn thread(
         .await?;
     loop {
         tokio::select! {
-            e = client.event() => {
-                let e = e?;
-                if matches!(e.event, Event::Lagged) {
-                    bail!("fell behind the daemon");
-                }
-                news.send(News::Event(e)).await?;
-            }
-            ask = asks.recv() => {
-                let answer = match ask {
-                    None => return Ok(()),
-                    Some(Ask::Start | Ask::Open(_) | Ask::Do { .. }) => unreachable!("handled by the caller"),
-                    Some(Ask::Older { thread_id, before }) => {
-                        let p = serde_json::json!({ "thread_id": thread_id, "before": before });
-                        match client.call("thread.history", p).await {
-                            Ok(page) => News::Older { before, page },
-                            Err(_) => News::NoOlder,
-                        }
-                    }
-                    Some(Ask::Output { item_id }) => {
-                        let p = serde_json::json!({ "item_id": item_id, "bytes": OUTPUT_BYTES });
-                        match client.call("item.output", p).await {
-                            Ok(end) => News::Output { item_id, end },
-                            Err(e) => News::NoOutput { item_id, why: format!("{e:#}") },
-                        }
-                    }
-                };
-                news.send(answer).await?;
-            }
-        }
+                   e = client.event() => {
+                       let e = e?;
+                       if matches!(e.event, Event::Lagged) {
+                           bail!("fell behind the daemon");
+                       }
+                       news.send(News::Event(e)).await?;
+                   }
+                   ask = asks.recv() => {
+                       let answer = match ask {
+                           None => return Ok(()),
+                           Some(
+                               Ask::Start | Ask::Open(_) | Ask::Do { .. } | Ask::Sessions { .. } | Ask::Import(_)
+        | Ask::Graph(_),
+                           ) => {
+                               unreachable!("handled by the caller")
+                           }
+                           Some(Ask::Older { thread_id, before }) => {
+                               let p = serde_json::json!({ "thread_id": thread_id, "before": before });
+                               match client.call("thread.history", p).await {
+                                   Ok(page) => News::Older { before, page },
+                                   Err(_) => News::NoOlder,
+                               }
+                           }
+                           Some(Ask::Output { item_id }) => {
+                               let p = serde_json::json!({ "item_id": item_id, "bytes": OUTPUT_BYTES });
+                               match client.call("item.output", p).await {
+                                   Ok(end) => News::Output { item_id, end },
+                                   Err(e) => News::NoOutput { item_id, why: format!("{e:#}") },
+                               }
+                           }
+                       };
+                       news.send(answer).await?;
+                   }
+               }
     }
 }

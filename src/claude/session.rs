@@ -243,7 +243,16 @@ impl Session {
                 self.emit(AgentEvent::ApprovalClosed { key }).await;
             }
             // What subagents say. Their approvals arrive as requests of our own.
-            _ if msg["parent_tool_use_id"].is_string() => {}
+            // Only the subagents that they start in turn are of interest.
+            Some(kind) if msg["parent_tool_use_id"].is_string() => {
+                if self.turn.as_ref().is_some_and(|t| t.started) {
+                    match kind {
+                        "assistant" => self.on_nested(msg).await,
+                        "user" => self.on_results(&msg["message"]["content"]).await,
+                        _ => {}
+                    }
+                }
+            }
             Some("user") if msg["isReplay"] == true => {
                 if let Some(turn) = &mut self.turn
                     && msg["uuid"] == turn.id.as_str()
@@ -372,6 +381,22 @@ impl Session {
         }
         if tool {
             self.look.expect();
+        }
+    }
+
+    async fn on_nested(&mut self, msg: &Value) {
+        let turn = self.turn.as_mut().expect("checked by the caller");
+        let blocks = msg["message"]["content"].as_array().into_iter().flatten();
+        let mut started = vec![];
+        for mut item in blocks.filter(|b| b["type"] == "tool_use").filter_map(protocol::tool_item) {
+            if item.kind == ItemKind::Agent {
+                item.parent = msg["parent_tool_use_id"].as_str().map(str::to_owned);
+                turn.tools.insert(item.native_id.clone(), item.clone());
+                started.push(item);
+            }
+        }
+        for item in started {
+            self.emit(AgentEvent::ItemStarted(item)).await;
         }
     }
 

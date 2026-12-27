@@ -156,6 +156,7 @@ pub fn item(v: &Value) -> Option<AgentItem> {
         title: String::new(),
         text: None,
         exit_code: None,
+        parent: None,
         output: None,
     };
     match v["type"].as_str()? {

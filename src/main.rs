@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -79,6 +79,40 @@ enum Command {
         /// Show it again
         #[arg(long)]
         undo: bool,
+    },
+    /// Find conversations that you had with an agent elsewhere
+    Sessions {
+        /// Words from its title or folder
+        text: Option<String>,
+        #[arg(long, default_value = "codex", value_parser = provider)]
+        provider: Provider,
+        /// Only those for this folder. Antigravity needs one
+        #[arg(long)]
+        folder: Option<PathBuf>,
+        /// Also those that a program started
+        #[arg(long)]
+        scripted: bool,
+    },
+    /// Make a thread of such a conversation, or add what is new in it. The agent's own copy stays as it is
+    Import {
+        /// Its full ID, from `hub sessions`
+        session: String,
+        #[arg(long, default_value = "codex", value_parser = provider)]
+        provider: Provider,
+        /// Its folder. Only Antigravity needs it
+        #[arg(long, default_value = ".")]
+        folder: PathBuf,
+        /// Ask before any change, in later turns
+        #[arg(long)]
+        read_only: bool,
+        /// For later turns, if the session's own is gone
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Show which agents a thread started, and which they started in turn
+    Map {
+        /// The start of its ID is enough
+        thread: String,
     },
     /// List threads
     List {
@@ -250,6 +284,42 @@ async fn run(command: Command) -> Result<ExitCode> {
             let id = find(&mut hub, "thread", &thread).await?;
             let _: Value = hub.call("thread.archive", json!({ "thread_id": id, "archived": !undo })).await?;
         }
+        Command::Sessions { text, provider, folder, scripted } => {
+            let query =
+                SessionQuery { provider, folder: folder.as_deref().map(full).transpose()?, text, scripted };
+            let found: Sessions = hub.call("session.list", json!(query)).await?;
+            for s in found.sessions {
+                let here = s.thread.map(|t| format!("  (thread {})", &t[..8])).unwrap_or_default();
+                let title: String = s.title.chars().take(60).collect();
+                println!("{}  {}  {}{here}", s.id, clean(&s.cwd), clean(&title));
+            }
+            if found.more > 0 {
+                eprintln!("{} more; add words or --folder to find them", found.more);
+            }
+        }
+        Command::Import { session, provider, folder, read_only, model } => {
+            let access = if read_only { Access::ReadOnly } else { Access::Workspace };
+            let import = Import { provider, session, cwd: full(&folder)?, access, model };
+            let done: Imported = hub.call("session.import", json!(import)).await?;
+            println!("{}", done.thread.id);
+            eprintln!("{} turns added", done.turns);
+        }
+        Command::Map { thread } => {
+            let id = find(&mut hub, "thread", &thread).await?;
+            let graph: Graph = hub.call("thread.graph", json!({ "thread_id": id })).await?;
+            let mut depth = std::collections::HashMap::new();
+            for n in graph.nodes {
+                let d = n.parent.as_ref().map_or(0, |p| depth.get(p).map_or(0, |d| d + 1));
+                let took = n.started_at.zip(n.ended_at).map(|(a, b)| format!(", {} s", b - a));
+                let who = match n.kind {
+                    NodeKind::Thread => format!("{} {}", n.provider.as_str(), &n.id[..8]),
+                    kind => kind.as_str().to_owned(),
+                };
+                let (indent, title, took) = ("  ".repeat(d), clean(&n.title), took.unwrap_or_default());
+                println!("{indent}[{who}] {title} ({}{took})", n.status.as_str());
+                depth.insert(n.id, d);
+            }
+        }
         Command::List { archived } => {
             let threads: Vec<ThreadSummary> =
                 hub.call("thread.list", json!({ "archived": archived })).await?;
@@ -267,6 +337,12 @@ async fn run(command: Command) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn full(folder: &Path) -> Result<String> {
+    let folder =
+        std::fs::canonicalize(folder).with_context(|| format!("cannot find {}", folder.display()))?;
+    Ok(folder.to_str().context("the folder's name is not valid text")?.to_owned())
 }
 
 async fn find(hub: &mut Client, kind: &str, prefix: &str) -> Result<String> {

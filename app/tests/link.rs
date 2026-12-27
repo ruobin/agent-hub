@@ -79,6 +79,9 @@ impl Daemon {
             text: text.into(),
             exit_code: None,
             output_file: None,
+            parent: None,
+            started_at: None,
+            ended_at: None,
         };
         self.save(turn, &item);
         item

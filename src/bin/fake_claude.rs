@@ -84,6 +84,9 @@ impl Fake {
                 let message = json!({ "id": id, "stop_reason": "tool_use", "content": [start(id)] });
                 say(json!({ "type": "assistant", "parent_tool_use_id": null, "message": message }));
             }
+            // The second one starts another, and says something that is not for us.
+            let message = json!({ "id": "n", "content": [start("three"), { "type": "text", "text": "hm" }] });
+            say(json!({ "type": "assistant", "parent_tool_use_id": "two", "message": message }));
             let end = json!({ "type": "tool_result", "tool_use_id": "one", "content": "found it" });
             return say(
                 json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [end] } }),

@@ -82,6 +82,9 @@ impl Demo {
             text: text.into(),
             exit_code: code,
             output_file: None,
+            parent: None,
+            started_at: None,
+            ended_at: None,
         };
         let (thread, saved) = (turn.thread_id.clone(), item.clone());
         self.write(move |tx| tx.save_item(&thread, &saved)).await;

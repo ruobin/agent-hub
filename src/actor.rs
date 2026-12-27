@@ -6,10 +6,11 @@ use crate::model::*;
 use crate::output::{OutputFile, Outputs};
 use crate::process::crash_point;
 use crate::providers::Providers;
-use crate::store::{self, Store};
+use crate::store::{self, Store, Tx};
 use crate::worktree;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -44,6 +45,12 @@ pub enum Request {
     RemoveWorktree {
         ignored: bool,
         reply: Reply<Worktree>,
+    },
+    /// Closes the agent, which would not see what happens to its session elsewhere.
+    Rest {
+        /// To use from now on.
+        model: Option<String>,
+        reply: Reply<()>,
     },
     Shutdown {
         done: oneshot::Sender<()>,
@@ -207,25 +214,7 @@ impl Actor {
         let error = error.filter(|_| status != TurnStatus::Completed);
         self.store
             .write(move |tx| {
-                let old = store::items(&tx.db, &turn.id)?;
-                for new in items {
-                    let old = old.iter().find(|i| i.native_id == new.native_id);
-                    let mut item = make_item(&turn.id, old, &new);
-                    // The last words before a crash may have reached only us.
-                    if let Some(old) = old
-                        && old.text.starts_with(&item.text)
-                    {
-                        item.text = old.text.clone();
-                    }
-                    if let (None, Some(output)) = (&item.output_file, new.output.filter(|o| !o.is_empty())) {
-                        let name = format!("{}.log", item.id);
-                        let mut file = OutputFile::create(&dir.join(&name))?;
-                        file.write(output.as_bytes())?;
-                        file.finish()?;
-                        item.output_file = Some(name);
-                    }
-                    tx.save_item(&turn.thread_id, &item)?;
-                }
+                save_history(tx, &turn, items, &dir)?;
                 tx.end_turn(&mut turn, status, error)
             })
             .await
@@ -358,6 +347,21 @@ impl Actor {
             }
             Request::RemoveWorktree { ignored, reply } => {
                 let _ = reply.send(self.remove_worktree(ignored).await);
+                Ok(())
+            }
+            Request::Rest { model, reply } => {
+                if self.turn.is_some() {
+                    let _ = reply.send(Err(anyhow!("the thread is working; stop it first")));
+                    return Ok(());
+                }
+                self.close_agent().await;
+                if let Some(model) = model {
+                    self.thread.model = Some(model.clone());
+                    let id = self.thread.id.clone();
+                    let sql = "UPDATE thread SET model = ?2 WHERE id = ?1";
+                    self.store.write(move |tx| Ok(tx.db.execute(sql, [id, model])?)).await?;
+                }
+                let _ = reply.send(Ok(()));
                 Ok(())
             }
             Request::Shutdown { .. } => unreachable!("handled by the main loop"),
@@ -534,7 +538,7 @@ impl Actor {
 
     async fn save_item(&mut self, new: AgentItem) -> Result<()> {
         let Some(turn) = &self.turn else { return Ok(()) };
-        let mut item = make_item(&turn.id, self.items.get(&new.native_id), &new);
+        let mut item = make_item(&turn.id, self.items.get(&new.native_id), &new, Some(now()));
         // Output that was not streamed comes with the finished item.
         if item.output_file.is_none()
             && let Some(output) = new.output.filter(|o| !o.is_empty())
@@ -660,8 +664,40 @@ impl Actor {
     }
 }
 
+/// Saves what an agent's history has of a turn, keeping what only we have.
+pub(crate) fn save_history(tx: &mut Tx, turn: &Turn, items: Vec<AgentItem>, dir: &Path) -> Result<()> {
+    let old = store::items(&tx.db, &turn.id)?;
+    let mut seen = HashMap::new();
+    for mut new in items {
+        // An ID is only sure to be unique in what we follow live.
+        let times = seen.entry(new.native_id.clone()).or_insert(0);
+        *times += 1;
+        if *times > 1 {
+            new.native_id = format!("{}#{times}", new.native_id);
+        }
+        let old = old.iter().find(|i| i.native_id == new.native_id);
+        let mut item = make_item(&turn.id, old, &new, None);
+        // The last words before a crash may have reached only us.
+        if let Some(old) = old
+            && old.text.starts_with(&item.text)
+        {
+            item.text = old.text.clone();
+        }
+        if let (None, Some(output)) = (&item.output_file, new.output.filter(|o| !o.is_empty())) {
+            let name = format!("{}.log", item.id);
+            let mut file = OutputFile::create(&dir.join(&name))?;
+            file.write(output.as_bytes())?;
+            file.finish()?;
+            item.output_file = Some(name);
+        }
+        tx.save_item(&turn.thread_id, &item)?;
+    }
+    Ok(())
+}
+
 /// Our record of an agent's item, keeping what an earlier version of it already had.
-fn make_item(turn_id: &str, old: Option<&Item>, new: &AgentItem) -> Item {
+fn make_item(turn_id: &str, old: Option<&Item>, new: &AgentItem, at: Option<i64>) -> Item {
+    let over = new.status != ItemStatus::InProgress;
     Item {
         id: old.map_or_else(new_id, |i| i.id.clone()),
         turn_id: turn_id.to_owned(),
@@ -672,6 +708,9 @@ fn make_item(turn_id: &str, old: Option<&Item>, new: &AgentItem) -> Item {
         text: new.text.clone().unwrap_or_default(),
         exit_code: new.exit_code,
         output_file: old.and_then(|i| i.output_file.clone()),
+        parent: new.parent.clone(),
+        started_at: old.map_or(at, |i| i.started_at),
+        ended_at: old.and_then(|i| i.ended_at).or(at).filter(|_| over),
     }
 }
 

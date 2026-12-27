@@ -123,10 +123,12 @@ impl Desk {
                 form
             }
         };
-        form.update(cx, |form, cx| form.focus(window, cx));
+        let shown = form.clone();
         let id = window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title("New thread").w(px(600.)).overlay_closable(false).child(form.clone())
+            dialog.title("New thread").w(px(600.)).overlay_closable(false).child(shown.clone())
         });
+        // Only now, or the dialog moves the focus a moment later, away from what the user has clicked.
+        form.update(cx, |form, cx| form.focus(window, cx));
         self.dialog = Some(id);
     }
 
@@ -140,10 +142,21 @@ impl Desk {
             .pt(px(12.))
             .gap_2()
             .child(
-                second("new-thread", cx)
-                    .label("New thread")
-                    .disabled(off)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        second("new-thread", cx)
+                            .flex_1()
+                            .label("New thread")
+                            .disabled(off)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
+                    )
+                    .child(
+                        second("import", cx)
+                            .label("Import")
+                            .disabled(off)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_importer(window, cx))),
+                    ),
             )
             .child(
                 h_flex()

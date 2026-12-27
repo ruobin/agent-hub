@@ -2,6 +2,8 @@
 
 mod approvals;
 mod daemon;
+mod import;
+mod map;
 mod new_thread;
 mod prompt;
 
@@ -23,6 +25,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, TestSupportExt as _,
     Window, actions, div, px, rgb,
 };
+pub use import::Importer;
+pub use map::places;
 pub use new_thread::Form;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -36,7 +40,7 @@ const FINISHED: usize = 50;
 const MAX_LINES: usize = 300;
 const MAX_PROMPT: usize = 3000;
 
-actions!(agent_hub, [NewThread, StopDaemon]);
+actions!(agent_hub, [NewThread, ImportSession, StopDaemon]);
 
 pub struct Desk {
     focus: FocusHandle,
@@ -74,6 +78,9 @@ pub struct Desk {
     /// Stays while hidden, so that nothing written in it is lost.
     form: Option<Entity<Form>>,
     dialog: Option<DialogId>,
+    importer: Option<Entity<Importer>>,
+    /// Shown instead of the conversation.
+    map: Option<map::Map>,
     /// Started once by itself. After that the user decides.
     start_tried: bool,
     /// Threads with a notification that may still be on screen.
@@ -257,6 +264,8 @@ impl Desk {
             _settle: None,
             form: None,
             dialog: None,
+            importer: None,
+            map: None,
             start_tried: false,
             noticed: HashMap::new(),
             introduce: None,
@@ -268,6 +277,16 @@ impl Desk {
     fn apply(&mut self, news: News, window: &mut Window, cx: &mut Context<Self>) {
         if let News::Done { key, result } = news {
             return self.done(key, result, window, cx);
+        }
+        let news = match news {
+            News::Sessions { n, result } => return self.found(n, result, cx),
+            News::Imported { session, result } => return self.imported(&session, result, window, cx),
+            News::Graph { thread, result } => return self.mapped(&thread, result, cx),
+            news => news,
+        };
+        // These come with every change to who works.
+        if matches!(news, News::Thread(_) | News::Threads(_)) {
+            self.update_map();
         }
         // An answer about the thread before may still be on its way.
         if let News::Opened(s) = &news
@@ -348,6 +367,7 @@ impl Desk {
         if self.selected.as_ref() == Some(&id) {
             return;
         }
+        self.map = None;
         let draft = self.drafts.remove(&id).unwrap_or_default();
         let old = self.input.read(cx).value().to_string();
         if let Some(before) = self.selected.take()
@@ -551,7 +571,7 @@ impl Desk {
             )
     }
 
-    fn header(&self, t: &Thread, cx: &App) -> impl IntoElement {
+    fn header(&self, t: &Thread, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match self.state.threads.get(&t.id) {
             Some(s) if !s.title.is_empty() => s.title.clone(),
             _ => "New thread".into(),
@@ -562,6 +582,7 @@ impl Desk {
             Access::Full => "Full access",
         };
         let place = t.worktree.as_ref().map(|w| w.branch.clone());
+        let team = t.parent_turn.is_some() || self.state.agents(&t.id).total > 0;
         let about = [
             Some(agent(t.provider).to_owned()),
             agents(self.state.agents(&t.id)),
@@ -576,7 +597,20 @@ impl Desk {
             .py(px(12.))
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().text_size(px(17.)).font_semibold().truncate().child(title))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().min_w_0().text_size(px(17.)).font_semibold().truncate().child(title))
+                    .when(self.map.is_some() || team, |d| {
+                        d.child(
+                            second("map-button", cx)
+                                .small()
+                                .label(if self.map.is_some() { "Conversation" } else { "Map" })
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_map(cx))),
+                        )
+                    }),
+            )
             .child(quiet(about.into_iter().flatten().collect::<Vec<_>>().join("  ·  "), cx).truncate())
     }
 
@@ -848,13 +882,18 @@ impl Render for Desk {
             main = main.child(self.inbox(cx));
         } else if let Some(open) = &self.state.open {
             main = main.child(self.header(&open.thread, cx));
-            let desk = cx.entity().downgrade();
-            let rows = MessageScroller::new("conversation", self.scroller.clone(), move |ix, _, cx| {
-                desk.update(cx, |desk, cx| desk.row(ix, cx)).unwrap_or_else(|_| div().into_any_element())
-            });
-            let rows = rows.with_row_style(StyleRefinement::default().py(px(6.)));
+            let content = if let Some(map) = &self.map {
+                self.draw_map(map, cx)
+            } else {
+                let desk = cx.entity().downgrade();
+                let rows = MessageScroller::new("conversation", self.scroller.clone(), move |ix, _, cx| {
+                    desk.update(cx, |desk, cx| desk.row(ix, cx)).unwrap_or_else(|_| div().into_any_element())
+                });
+                let rows = rows.with_row_style(StyleRefinement::default().py(px(6.)));
+                div().flex_1().min_h_0().child(rows).into_any_element()
+            };
             let below = v_flex().w_full().max_w(px(800.)).mx_auto().gap(px(10.));
-            main = main.child(div().flex_1().min_h_0().child(rows)).child(
+            main = main.child(content).child(
                 div()
                     .px(px(28.))
                     .pt_2()
@@ -866,6 +905,7 @@ impl Render for Desk {
             .size_full()
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &NewThread, window, cx| this.open_form(window, cx)))
+            .on_action(cx.listener(|this, _: &ImportSession, window, cx| this.open_importer(window, cx)))
             .on_action(cx.listener(|this, _: &StopDaemon, window, cx| this.ask_to_stop(window, cx)))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)

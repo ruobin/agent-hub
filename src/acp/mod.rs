@@ -5,7 +5,7 @@ mod history;
 pub mod protocol;
 mod session;
 
-pub use history::find_prompt;
+pub use history::{find_prompt, session, sessions};
 pub use session::spawn;
 
 use std::path::PathBuf;

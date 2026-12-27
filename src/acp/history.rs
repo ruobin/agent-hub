@@ -3,11 +3,11 @@
 use super::AcpConfig;
 use super::connection::Connection;
 use super::protocol::{self, Texts};
-use crate::agent::{AgentItem, Found};
-use crate::model::{ItemStatus, Thread, TurnStatus};
+use crate::agent::{AgentItem, Found, PastSession, PastTurn};
+use crate::model::{Access, ItemStatus, Provider, Session, Thread, TurnStatus, new_id, now, seconds, title};
 use crate::store::Store;
-use anyhow::{Result, bail};
-use serde_json::Value;
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 
 pub const NO_SESSION: i64 = -32002;
 
@@ -42,17 +42,161 @@ impl Replay<'_> {
             && let Some(mut item) = protocol::tool_item(u)
         {
             self.end_text();
-            // Cut off, or stopped, which it reports as a failure without an exit code.
-            let cut_off =
-                item.status == ItemStatus::Failed && item.output.is_some() && item.exit_code.is_none();
-            if item.status == ItemStatus::InProgress || cut_off {
-                item.status = ItemStatus::Interrupted;
-            }
+            settle(&mut item);
             match self.items.iter_mut().find(|i| i.native_id == item.native_id) {
                 Some(old) => *old = item,
                 None => self.items.push(item),
             }
         }
+    }
+}
+
+/// Cut off, or stopped, which it reports as a failure without an exit code.
+fn settle(item: &mut AgentItem) {
+    let cut_off = item.status == ItemStatus::Failed && item.output.is_some() && item.exit_code.is_none();
+    if item.status == ItemStatus::InProgress || cut_off {
+        item.status = ItemStatus::Interrupted;
+    }
+}
+
+const MAX_SESSIONS: usize = 5000;
+
+/// A connection that belongs to no thread of ours.
+async fn visit(config: &AcpConfig, store: &Store, cwd: &str) -> Result<Connection> {
+    let thread = Thread {
+        id: new_id(),
+        provider: Provider::Antigravity,
+        cwd: cwd.to_owned(),
+        model: None,
+        effort: None,
+        // Read-only threads have a history of their own.
+        access: Access::Workspace,
+        native_id: None,
+        worktree: None,
+        delegate: false,
+        parent_turn: None,
+        title: None,
+    };
+    Connection::open(config, store, &thread).await
+}
+
+/// The sessions of one folder. To list all of them took over 40 seconds with 9,000.
+pub async fn sessions(config: &AcpConfig, store: &Store, folder: &str) -> Result<Vec<Session>> {
+    let mut c = visit(config, store, folder).await?;
+    let found = list(&mut c, folder).await;
+    c.close(None).await;
+    found
+}
+
+async fn list(c: &mut Connection, folder: &str) -> Result<Vec<Session>> {
+    c.initialize().await?;
+    let (mut all, mut query) = (Vec::new(), json!({ "cwd": folder }));
+    loop {
+        let mut page = c.must("session/list", query.clone()).await?;
+        let sessions = page["sessions"].as_array().context("Antigravity sent no list of sessions")?;
+        all.extend(sessions.iter().filter_map(|s| {
+            let updated_at = s["updatedAt"].as_str().and_then(seconds).unwrap_or_default();
+            Some(Session {
+                id: s["sessionId"].as_str()?.to_owned(),
+                title: title(s["title"].as_str().unwrap_or_default()),
+                cwd: s["cwd"].as_str()?.to_owned(),
+                updated_at,
+                scripted: false,
+                thread: None,
+            })
+        }));
+        let next = page["nextCursor"].take();
+        if next.is_null() || next == query["cursor"] || all.len() >= MAX_SESSIONS {
+            return Ok(all);
+        }
+        query["cursor"] = next;
+    }
+}
+
+/// All of a session, to show it here.
+pub async fn session(config: &AcpConfig, store: &Store, id: &str, cwd: &str) -> Result<PastSession> {
+    let mut c = visit(config, store, cwd).await?;
+    let read = read(&mut c, id, cwd).await;
+    c.close(None).await;
+    read
+}
+
+async fn read(c: &mut Connection, id: &str, cwd: &str) -> Result<PastSession> {
+    // The replay has neither times nor a title.
+    let about = list(c, cwd).await?.into_iter().find(|s| s.id == id);
+    let mut all = Whole::default();
+    match c.ask("session/load", protocol::open(cwd, Some(id), None), |u| all.add(u)).await? {
+        Ok(_) => {}
+        Err(e) if e["code"] == NO_SESSION => bail!("Antigravity no longer has this session"),
+        Err(e) => bail!("cannot read Antigravity's history: {}", protocol::why(&e)),
+    }
+    let at = about.as_ref().map(|s| s.updated_at).filter(|at| *at > 0).unwrap_or_else(now);
+    let title = about.map(|s| s.title).filter(|t| !t.is_empty());
+    Ok(PastSession { cwd: cwd.to_owned(), title, turns: all.end(at) })
+}
+
+/// Collects all turns from a replayed history.
+#[derive(Default)]
+struct Whole {
+    /// Each prompt, and what followed.
+    turns: Vec<(String, Vec<AgentItem>)>,
+    in_prompt: bool,
+    texts: Texts,
+}
+
+impl Whole {
+    fn end_text(&mut self) {
+        if let (Some(text), Some((_, items))) = (self.texts.close(), self.turns.last_mut()) {
+            items.push(text);
+        }
+    }
+
+    fn add(&mut self, u: &Value) {
+        if u["sessionUpdate"] == "user_message_chunk" {
+            self.end_text();
+            if !self.in_prompt {
+                self.turns.push(Default::default());
+                self.in_prompt = true;
+            }
+            let text = u["content"]["text"].as_str().unwrap_or_default();
+            if !protocol::has_mark(text)
+                && let Some((prompt, _)) = self.turns.last_mut()
+            {
+                prompt.push_str(text);
+            }
+        } else if let Some((kind, text)) = protocol::chunk(u) {
+            self.in_prompt = false;
+            if !self.texts.continues(u, kind) {
+                self.end_text();
+            }
+            self.texts.add(u, kind, text);
+        } else if protocol::is_tool(u)
+            && let Some(mut item) = protocol::tool_item(u)
+        {
+            self.in_prompt = false;
+            self.end_text();
+            settle(&mut item);
+            let Some((_, items)) = self.turns.last_mut() else { return };
+            match items.iter_mut().find(|i| i.native_id == item.native_id) {
+                Some(old) => *old = item,
+                None => items.push(item),
+            }
+        }
+    }
+
+    fn end(mut self, at: i64) -> Vec<PastTurn> {
+        self.end_text();
+        let turn = |(n, (prompt, items)): (usize, (String, Vec<AgentItem>))| PastTurn {
+            native_id: format!("past-{n}"),
+            prompt: prompt.trim().to_owned(),
+            created_at: at,
+            ended_at: at,
+            // It does not say how a turn ended.
+            status: TurnStatus::Completed,
+            error: None,
+            items,
+        };
+        self.turns.into_iter().enumerate().map(turn).collect()
     }
 }
 
@@ -123,5 +267,9 @@ mod tests {
         assert_eq!(items[..2], [done("s:reasoning", "hm"), done("s:message", "one moment")]);
         assert_eq!((items[2].1, &items[3]), (ItemStatus::Interrupted, &done("s:message:2", "after")));
         assert_eq!(read("three"), (false, vec![]));
+        let mut all = Whole::default();
+        lines.iter().for_each(|l| all.add(l));
+        let all: Vec<_> = all.end(7).into_iter().map(|t| (t.prompt, t.items.len())).collect();
+        assert_eq!(all, [("same".into(), 1), ("same".into(), 4), ("from elsewhere".into(), 1)]);
     }
 }

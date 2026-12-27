@@ -88,6 +88,19 @@ pub fn short_path(path: &str, cwd: &str) -> String {
     path.split(", ").map(short).collect::<Vec<_>>().join(", ")
 }
 
+/// How long ago something was, in words.
+pub fn ago(now: i64, at: i64) -> String {
+    let some = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    match now.saturating_sub(at) {
+        _ if at <= 0 => "at an unknown time".into(),
+        ..60 => "just now".into(),
+        s @ ..3600 => some(s / 60, "minute"),
+        s @ ..86_400 => some(s / 3600, "hour"),
+        s @ ..5_184_000 => some(s / 86_400, "day"),
+        s => some(s / 2_592_000, "month"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

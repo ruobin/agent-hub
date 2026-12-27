@@ -93,7 +93,9 @@ pub struct Hub {
     pub(crate) config: Arc<Config>,
     /// Held while a delegated task starts.
     pub(crate) delegating: tokio::sync::Mutex<()>,
-    providers: Arc<Providers>,
+    /// Held while a session is imported.
+    pub(crate) importing: tokio::sync::Mutex<()>,
+    pub(crate) providers: Arc<Providers>,
     outputs: Outputs,
     actors: Mutex<HashMap<String, mpsc::Sender<Request>>>,
     /// A client asked the daemon to end.
@@ -133,6 +135,7 @@ impl Hub {
             store,
             config: Arc::new(config),
             delegating: Default::default(),
+            importing: Default::default(),
             providers,
             outputs: Default::default(),
             actors: Mutex::default(),
@@ -169,7 +172,11 @@ impl Hub {
         Ok(tx)
     }
 
-    async fn ask<T>(&self, thread_id: &str, request: impl FnOnce(Reply<T>) -> Request) -> Result<T> {
+    pub(crate) async fn ask<T>(
+        &self,
+        thread_id: &str,
+        request: impl FnOnce(Reply<T>) -> Request,
+    ) -> Result<T> {
         let (tx, rx) = oneshot::channel();
         let stopped = || anyhow!("the thread stopped; see the daemon's log");
         self.actor(thread_id).await?.send(request(tx)).await.map_err(|_| stopped())?;

@@ -66,6 +66,10 @@ pub fn is_mark(text: &str, turn: &str) -> bool {
     text.contains(&format!("{MARK}{turn}"))
 }
 
+pub fn has_mark(text: &str) -> bool {
+    text.contains(MARK)
+}
+
 pub fn unsupported(id: &Value) -> Value {
     json!({ "id": id, "error": { "code": -32601, "message": "not supported" } })
 }
@@ -114,7 +118,16 @@ pub fn turn_result(msg: &Value) -> (TurnStatus, Option<String>) {
 
 pub fn text_item(native_id: String, kind: ItemKind, text: Option<String>) -> AgentItem {
     let status = if text.is_some() { ItemStatus::Completed } else { ItemStatus::InProgress };
-    AgentItem { native_id, kind, status, title: String::new(), text, exit_code: None, output: None }
+    AgentItem {
+        native_id,
+        kind,
+        status,
+        title: String::new(),
+        text,
+        exit_code: None,
+        parent: None,
+        output: None,
+    }
 }
 
 /// Only the lines that differ, because the agent sends whole files.

@@ -460,6 +460,9 @@ async fn add_turns(hub: &Hub, turns: Vec<(Turn, usize)>) {
                 text: "x".repeat(*text),
                 exit_code: None,
                 output_file: None,
+                parent: None,
+                started_at: None,
+                ended_at: None,
             };
             tx.save_item(&turn.thread_id, &item)?;
         }

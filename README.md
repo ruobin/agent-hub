@@ -29,6 +29,9 @@ hub approve 91bc                        # or --deny, or --session
 hub stop 3f2a                           # also drops waiting prompts
 hub retry 3f2a                          # send the last prompt again, if it did not complete
 hub list                                # --archived for the hidden ones
+hub sessions --provider claude words    # what you did with an agent elsewhere
+hub import <session> --provider claude  # make a thread of it, or add what is new
+hub map <thread>                        # which agents started which
 hub archive 3f2a                        # hide a finished thread; --undo shows it again
 ```
 

@@ -141,6 +141,57 @@ pub struct Item {
     pub exit_code: Option<i64>,
     /// File under `output/` holding a command's output.
     pub output_file: Option<String>,
+    /// The native ID of the subagent that did this, if it was not the agent itself.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Known only for what we saw happen.
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+}
+
+text_enum!(NodeKind {
+    Thread = "thread",
+    /// A prompt that made its thread start agents. Only there if more than one did.
+    Turn = "turn",
+    /// One of the provider's own subagents.
+    Agent = "agent",
+});
+
+text_enum!(NodeStatus {
+    /// Without a prompt yet, or with its prompt waiting.
+    Waiting = "waiting",
+    Working = "working",
+    NeedsYou = "needs_you",
+    /// The provider does not tell how it went on.
+    Started = "started",
+    Done = "done",
+    Failed = "failed",
+    Stopped = "stopped",
+    /// We cannot tell what happened.
+    Unclear = "unclear",
+});
+
+/// Which agent started which: a tree, each node after its parent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    /// Of the thread, turn or item.
+    pub id: String,
+    pub parent: Option<String>,
+    pub kind: NodeKind,
+    /// The thread that it is, or is part of.
+    pub thread: String,
+    pub provider: Provider,
+    pub title: String,
+    pub status: NodeStatus,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -261,12 +312,82 @@ pub struct Subagents {
     pub working: u32,
 }
 
+/// A conversation that a provider keeps, whoever started it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    /// The provider's own ID.
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    /// Seconds since 1970. 0 if the provider does not say.
+    pub updated_at: i64,
+    /// Started by a program, not by a person. Only Claude tells.
+    pub scripted: bool,
+    /// The thread that has it, if it is one of ours or was imported.
+    pub thread: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionQuery {
+    pub provider: Provider,
+    /// Only those made for this folder, or one inside it. Antigravity needs one, and leaves out those inside.
+    pub folder: Option<String>,
+    /// Only those with this in their title or folder.
+    pub text: Option<String>,
+    #[serde(default)]
+    pub scripted: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Sessions {
+    /// The latest first.
+    pub sessions: Vec<Session>,
+    /// How many more there are.
+    pub more: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Import {
+    pub provider: Provider,
+    pub session: String,
+    /// The folder of the session. Only Antigravity needs it.
+    pub cwd: String,
+    /// For the turns that follow, unless there is a thread already.
+    pub access: Access,
+    /// For the turns that follow. Without one the provider decides, and Codex keeps to the session's own.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Imported {
+    pub thread: Thread,
+    /// How many turns were not there before.
+    pub turns: usize,
+}
+
 const MAX_TITLE: usize = 120;
 
 /// The first line that says something.
 pub fn title(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
     line.chars().take(MAX_TITLE).collect()
+}
+
+/// Seconds since 1970, from a time in UTC such as "2026-12-27T06:41:15.304Z".
+pub fn seconds(time: &str) -> Option<i64> {
+    let (date, clock) = time.strip_suffix('Z')?.split_once('T')?;
+    let mut date = date.splitn(3, '-').map(|n| n.parse::<i64>().ok());
+    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
+    let mut clock = clock.split('.').next()?.splitn(3, ':').map(|n| n.parse::<i64>().ok());
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Years that begin in March have their leap day at the end.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 /// Seconds since 1970.
@@ -276,4 +397,18 @@ pub fn now() -> i64 {
 
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_times() {
+        assert_eq!(seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(seconds("2024-02-29T12:00:00.5Z"), Some(1_709_208_000));
+        assert_eq!(seconds("2026-12-27T06:41:15.304Z"), Some(1_798_353_675));
+        assert_eq!(seconds("yesterday"), None);
+        assert_eq!(seconds("2026-13-01T00:00:00Z"), None);
+    }
 }

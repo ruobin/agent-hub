@@ -2,7 +2,7 @@
 
 use agent_hub::model::*;
 use agent_hub_app::link::{Ask, Key, Link, News};
-use agent_hub_app::ui::{Desk, StopDaemon};
+use agent_hub_app::ui::{Desk, StopDaemon, places};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -532,4 +532,97 @@ fn the_list_shows_how_many_agents_a_thread_started(cx: &mut TestAppContext) {
     app.send(News::Thread(ThreadSummary { subagents, ..summary("a", "running", 1) }));
     assert!(app.shows("agents-a"));
     assert!(!app.shows("agents-b"));
+}
+
+fn node(id: &str, parent: Option<&str>, kind: &str) -> Node {
+    let v = json!({ "id": id, "parent": parent, "kind": kind, "thread": id, "provider": "claude", "title": id,
+        "status": "working", "started_at": 1, "ended_at": null });
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn the_map_puts_parents_in_the_middle_of_what_they_started() {
+    let nodes = [
+        node("root", None, "thread"),
+        node("x", Some("root"), "agent"),
+        node("y", Some("root"), "agent"),
+        node("y1", Some("y"), "agent"),
+        node("y2", Some("y"), "agent"),
+        node("lost", Some("gone"), "agent"),
+    ];
+    assert_eq!(places(&nodes), [(0, 0.75), (1, 0.), (1, 1.5), (2, 1.), (2, 2.), (0, 3.)]);
+    assert!(places(&[]).is_empty());
+}
+
+#[gpui_kit::test]
+fn the_map_keeps_up_and_opens_threads(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let working = |id: &str| ThreadSummary {
+        subagents: Subagents { total: 1, working: 1 },
+        ..summary(id, "running", 1)
+    };
+    app.list(vec![working("a"), summary("b", "running", 1)]);
+    app.click("thread-a");
+    app.send(opened("a", vec![turn("t", "running")], vec![], false));
+    app.asked();
+    app.click("map-button");
+    assert_eq!(app.asked(), [r#"Graph("a")"#]);
+    // Two changes while the answer is on its way need only one more look.
+    app.send(News::Thread(working("a")));
+    app.send(News::Thread(working("a")));
+    assert!(app.asked().is_empty());
+    let graph = Graph { nodes: vec![node("a", None, "thread"), node("b", Some("a"), "thread")] };
+    app.send(News::Graph { thread: "a".into(), result: Ok(graph.clone()) });
+    assert_eq!(app.asked(), [r#"Graph("a")"#]);
+    assert!(app.shows("node-a") && app.shows("node-b"));
+    app.send(News::Graph { thread: "a".into(), result: Err("away".into()) });
+    assert!(app.shows("node-b"), "an error takes nothing away");
+    assert!(app.asked().is_empty());
+
+    app.click("node-b");
+    assert!(!app.shows("map"));
+    assert_eq!(app.desk.read_with(app.cx, |d, _| d.selected().map(str::to_owned)).as_deref(), Some("b"));
+    app.send(News::Graph { thread: "a".into(), result: Ok(graph) });
+    assert!(!app.shows("map"), "it was for another thread");
+}
+
+fn session(id: &str, thread: Option<&str>) -> Session {
+    serde_json::from_value(
+        json!({ "id": id, "title": id, "cwd": "/w", "updated_at": 5, "scripted": false, "thread": thread }),
+    )
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn imports_the_chosen_sessions_and_opens_the_first(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "completed", 1)]);
+    app.asked();
+    app.click("import");
+    let text = app.desk.read_with(app.cx, |d, cx| d.importer().unwrap().read(cx).search_box().clone());
+    assert!(app.cx.update(|window, cx| text.focus_handle(cx).is_focused(window)));
+    assert!(app.asked()[0].starts_with("Sessions { n: 1, query: SessionQuery { provider: Claude"));
+    let found = |ids: &[&str]| Sessions { sessions: ids.iter().map(|i| session(i, None)).collect(), more: 0 };
+    app.send(News::Sessions { n: 0, result: Ok(found(&["late"])) });
+    assert!(!app.shows("session-late"), "an answer to an earlier search");
+    app.send(News::Sessions { n: 1, result: Ok(found(&["x", "y", "z"])) });
+    for id in ["session-x", "session-y", "session-z", "session-y"] {
+        app.click(id);
+    }
+    app.click("start-import");
+    let asked = app.asked();
+    assert!(asked.len() == 1 && asked[0].matches("Import {").count() == 2, "{asked:?}");
+    app.click("start-import");
+    assert!(app.asked().is_empty(), "not twice");
+
+    let done = |id: &str| Imported { thread: thread(id), turns: 1 };
+    app.send(News::Imported { session: "x".into(), result: Ok(done("new-x")) });
+    app.send(News::Imported { session: "z".into(), result: Err("no prompts".into()) });
+    assert!(app.shows("session-z"), "it stays, to tell about the problem");
+    app.click("start-import");
+    assert!(app.asked()[0].contains("\"z\""), "only what is left");
+    app.send(News::Imported { session: "z".into(), result: Ok(done("new-z")) });
+    app.draw();
+    assert!(app.desk.read_with(app.cx, |d, _| d.importer().is_none()));
+    assert_eq!(app.desk.read_with(app.cx, |d, _| d.selected().map(str::to_owned)).as_deref(), Some("new-x"));
 }

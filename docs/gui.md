@@ -10,7 +10,7 @@ A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-de
 - **Thread list,** in three groups: Needs you, Working, Finished. A delegated thread sits under the one that
   asked for it.
 - **How many agents a thread started,** and how many of them work, in the list and above the conversation. It counts
-  threads it delegated to, unless they are archived, and the provider's own subagents, but not what those start.
+  threads it delegated to, unless they are archived, and the provider's own subagents. What those start counts too, but only Claude tells.
 - **Conversation,** live. Commands and file changes are one line each, and open on a click.
 - **Approvals,** all in one place, and also above the prompt box of the thread they belong to. A parent thread
   shows its children's too. There is no "allow all" button.
@@ -18,6 +18,34 @@ A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-de
 - **Turns with an unknown end** say so, and offer to send the prompt again. The app never does that by itself.
 
 "Allow for this session" is missing for Antigravity, which only offers "once".
+
+- **Import:** makes threads of sessions from Claude, Codex or Antigravity. See below.
+- **Map:** a button in the header of any thread that started agents, or was started by one. It shows the whole
+  tree: delegated threads of every provider, and their providers' own subagents, with state and time. It
+  changes as they work, and a click opens the thread. If several prompts started agents, each prompt gets a
+  node. `hub map <thread>` prints the same.
+
+## Import
+
+`session.list` and `session.import`, or `hub sessions` and `hub import`. The agent's own copy is only read.
+The next prompt continues that same session, with the access and model chosen here.
+
+| | Lists | Notes |
+|---|---|---|
+| Claude | all, in about a second for 455 files | Hides sessions that a program started, unless asked |
+| Codex | all, in about 3 seconds for 571 | Continues with the session's model. If that is gone, import again with another |
+| Antigravity | one folder at a time, in about 5 seconds | No times for single turns. Cannot be read-only, or be imported twice |
+
+Importing again adds the turns that were made elsewhere since. A session that is open in two places at once
+can go wrong, so the window warns about those used in the last 15 minutes.
+
+## The map
+
+It is drawn from what the daemon stores: `thread.parent_turn`, and items of kind `agent` with their `parent`
+and times (`thread.graph`). It shows who started whom, not which result went where: no provider reports that.
+Codex and Antigravity tell only that a subagent started. Imported subagents have no times.
+
+A dialog moves the focus to its first button a moment after it opens, so set the focus after `open_dialog`.
 
 ## How it works
 

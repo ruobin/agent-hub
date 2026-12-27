@@ -119,6 +119,25 @@ fn main() {
             }
             "thread/resume" if fake.history(thread).is_none() => say(missing),
             "thread/resume" => say(json!({ "id": id, "result": { "thread": { "id": thread } } })),
+            // Two pages of each, in the mode for looking at old sessions.
+            "thread/list" => {
+                let first = p["cursor"].is_null();
+                let id_ = if first { "old" } else { "older" };
+                let row =
+                    json!({ "id": id_, "name": null, "preview": "Fix it\nnow", "cwd": "/w", "updatedAt": 7 });
+                let next = first.then_some("more");
+                say(json!({ "id": id, "result": { "data": [row], "nextCursor": next } }));
+            }
+            "thread/read" if fake.mode() == "import" => {
+                let about = json!({ "id": thread, "name": "Fixes", "cwd": "/w", "turns": [] });
+                say(json!({ "id": id, "result": { "thread": about } }));
+            }
+            "thread/turns/list" if fake.mode() == "import" => {
+                let turns = fake.history(thread).unwrap();
+                let at = p["cursor"].as_u64().unwrap_or(0);
+                let next = (turns.as_array().unwrap().len() as u64 > at + 1).then_some(at + 1);
+                say(json!({ "id": id, "result": { "data": [turns[at as usize]], "nextCursor": next } }));
+            }
             "thread/turns/list" => {
                 fake.log("lists", thread);
                 let last = fake.history(thread).and_then(|t| t.as_array().unwrap().last().cloned());

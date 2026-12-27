@@ -223,6 +223,12 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
             let p: Output = params(p)?;
             json!(hub.output(p.item_id, p.bytes).await?)
         }
+        "thread.graph" => {
+            let id = params::<ThreadId>(p)?.thread_id;
+            json!(hub.store.read(move |db, _| store::graph(db, &id)).await?)
+        }
+        "session.list" => json!(hub.sessions(params(p)?).await?),
+        "session.import" => json!(hub.import(params(p)?).await?),
         "hub.stop" => {
             hub.ask_to_end();
             json!(null)
