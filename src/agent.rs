@@ -64,7 +64,7 @@ pub struct AgentItem {
     pub kind: ItemKind,
     pub status: ItemStatus,
     pub title: String,
-    /// `None` when the text arrives only as deltas.
+    /// All of it. `None` only while it is still arriving as deltas.
     pub text: Option<String>,
     pub exit_code: Option<i64>,
     /// A command's full output, for agents that do not stream it.

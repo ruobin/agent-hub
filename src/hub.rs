@@ -1,5 +1,6 @@
 //! The daemon's state: the store and one actor per thread in use.
 
+use crate::acp::AcpConfig;
 use crate::actor::{self, Reply, Request};
 use crate::claude::ClaudeConfig;
 use crate::codex::SessionConfig;
@@ -25,6 +26,7 @@ pub struct Config {
     pub idle: Duration,
     pub codex: SessionConfig,
     pub claude: ClaudeConfig,
+    pub antigravity: AcpConfig,
     /// This program, which agents that may delegate run as their MCP server.
     pub program: PathBuf,
     /// How many delegated threads may work at once.
@@ -46,8 +48,14 @@ impl Config {
             Ok(s) => s.parse().context("AGENT_HUB_MAX_DELEGATED must be a whole number")?,
             Err(_) => 4,
         };
+        let antigravity = AcpConfig {
+            program: std::env::var("AGENT_HUB_ANTIGRAVITY").unwrap_or_else(|_| "agy".into()),
+            read_only_dir: home.join("antigravity"),
+            stop_timeout: Duration::from_secs(10),
+        };
         Ok(Self {
             home,
+            antigravity,
             program: std::env::current_exe()?,
             max_delegated,
             idle: Duration::from_secs(idle),
@@ -98,6 +106,8 @@ impl Hub {
         private_dir(&config.home).with_context(|| format!("cannot use {}", config.home.display()))?;
         // Git reports real paths.
         config.home = config.home.canonicalize()?;
+        config.antigravity.read_only_dir = config.home.join("antigravity");
+        private_dir(&config.antigravity.read_only_dir)?;
         private_dir(&config.worktree_dir())?;
         private_dir(&config.output_dir())?;
         let lock = std::fs::File::create(config.home.join("lock"))?;

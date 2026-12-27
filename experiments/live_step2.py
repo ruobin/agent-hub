@@ -1,6 +1,6 @@
 """Step 2 against the real agent: kill -9 the daemon, or the agent, at various moments.
 
-Usage: live_step2.py [codex|claude]
+Usage: live_step2.py [codex|claude|antigravity]
 
 Each prompt appends one line to a file, so running it twice would show. Uses temporary data folders and
 a few small prompts. Build first: cargo build --release
@@ -13,7 +13,9 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HUB = root + "/target/release/hub"
 
 AGENT = sys.argv[1] if len(sys.argv) > 1 else "codex"
-MODEL = {"codex": ["--model", "gpt-6-luna", "--effort", "low"], "claude": ["--provider", "claude", "--model", "haiku", "--full-access"]}[AGENT]
+MODEL = {"codex": ["--model", "gpt-6-luna", "--effort", "low"], "claude": ["--provider", "claude", "--model", "haiku", "--full-access"],
+         "antigravity": ["--provider", "antigravity", "--model", "gemini-4-neon-low", "--full-access"]}[AGENT]
+PROGRAM = {"antigravity": "agy"}.get(AGENT, AGENT)
 
 def trial(a):
     victim, delay = a
@@ -43,7 +45,7 @@ def trial(a):
         if victim == "daemon":
             d.kill(); d.wait(); d = daemon()
         else:
-            os.kill(next(p for p, v in before.items() if v[3] == AGENT), signal.SIGKILL)
+            os.kill(next(p for p, v in before.items() if v[3] == PROGRAM), signal.SIGKILL)
         t0, end = time.monotonic(), time.monotonic() + 60
         while turn()[0] in ("queued", "starting", "running") and time.monotonic() < end: time.sleep(0.05)
         took = time.monotonic() - t0

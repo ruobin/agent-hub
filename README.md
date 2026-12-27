@@ -1,18 +1,18 @@
 # agent-hub
 
 A small local daemon, written in Rust, that runs coding agents from different
-providers side by side and survives crashes. It runs Codex and Claude today. Agents that
-speak ACP (Agent Client Protocol) come next.
+providers side by side and survives crashes. It runs Codex, Claude and Antigravity.
+A desktop app comes next.
 
 It borrows ideas from [T3 Code](https://github.com/pingdotgg/t3code) but is a new
 program, not a port. It is not affiliated with T3 Tools.
 
-**Status:** you can run several Codex and Claude threads from the command line, with approvals, stop and
+**Status:** you can run several Codex, Claude and Antigravity threads from the command line, with approvals, stop and
 resume. If the daemon or an agent crashes, each turn is settled by checking the agent's own history.
 
 ## Use it
 
-Needs macOS, Rust, and a signed-in `codex` or `claude`.
+Needs macOS, Rust, and a signed-in `codex`, `claude` or `agy`.
 
 ```bash
 cargo build --release
@@ -20,7 +20,7 @@ alias hub="$PWD/target/release/hub"
 
 hub daemon                              # leave running in its own terminal
 
-hub new --cwd ~/some/project            # prints a thread ID; add --provider claude for Claude
+hub new --cwd ~/some/project            # prints a thread ID; --provider claude or antigravity for those
 hub new --cwd ~/some/project --worktree # the same, in a folder and branch of its own
 hub new --cwd ~/some/project --delegate # its agent may give work to other agents
 hub send 3f2a "Explain this project"    # the first few characters of an ID are enough
@@ -31,8 +31,9 @@ hub retry 3f2a                          # send the last prompt again, if it did 
 hub list
 ```
 
-By default Codex can write only in the thread's folder, and asks before going further. **Claude has no such
-sandbox:** it can edit in the folder, and asks about the rest unless your own Claude settings allow it.
+By default Codex can write only in the thread's folder, and asks before going further. **Claude and
+Antigravity have no such sandbox:** they can edit in the folder, and ask about the rest unless your own
+settings for them allow it.
 `hub new` also takes `--read-only`, `--full-access`, `--model` and `--effort`.
 
 | Setting | Default |
@@ -41,11 +42,12 @@ sandbox:** it can edit in the folder, and asks about the rest unless your own Cl
 | `AGENT_HUB_IDLE_SECONDS` | `300` |
 | `AGENT_HUB_CODEX` | `codex` |
 | `AGENT_HUB_CLAUDE` | `claude` |
+| `AGENT_HUB_ANTIGRAVITY` | `agy` |
 | `AGENT_HUB_MAX_DELEGATED` | `4` |
 | `AGENT_HUB_LOG` | `info` |
 
 `cargo test` uses recorded sessions and pretend agents, and needs no account. `live_step1.py`,
-`live_step2.py` and `live_claude.py` in `experiments/` check the release build against the real agents with
+`live_step2.py`, `live_claude.py` and `live_antigravity.py` in `experiments/` check the release build against the real agents with
 a few small prompts.
 
 ## Docs
@@ -56,6 +58,7 @@ a few small prompts.
 | [docs/recovery.md](docs/recovery.md) | What happens to a turn when something crashes |
 | [docs/codex.md](docs/codex.md) | How the Codex adapter talks to `codex app-server` |
 | [docs/claude.md](docs/claude.md) | How the Claude adapter drives `claude`, and what your settings change |
+| [docs/antigravity.md](docs/antigravity.md) | How the ACP adapter drives `agy`, and what your settings change |
 | [docs/worktrees.md](docs/worktrees.md) | Giving each thread its own copy of a repository |
 | [docs/delegation.md](docs/delegation.md) | Letting an agent give work to another |
 | [docs/plan.md](docs/plan.md) | Build order, experiment results, and the go/no-go test |

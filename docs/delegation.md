@@ -15,8 +15,8 @@ Three tools, from an MCP server that is `hub` itself (`hub mcp`, one small proce
 
 | Tool | Does |
 |---|---|
-| `delegate_task` | Starts a new thread with Codex or Claude, and returns at once |
-| `thread_wait` | Waits up to 10 minutes for the answers. It can be called again |
+| `delegate_task` | Starts a new thread with Codex, Claude or Antigravity, and returns at once |
+| `thread_wait` | Waits up to 10 minutes for the answers, or 2.5 for Antigravity. It can be called again |
 | `thread_read` | Shows the steps taken so far |
 
 You allowed these three by using `--delegate`, so they never ask. What the new thread does asks as usual.
@@ -39,8 +39,8 @@ after 5 idle seconds instead of 5 minutes. Its worktree stays until you remove i
 Whoever watches the first thread also sees what its tasks ask for, and answers with `hub approve`. The
 waiting agent cannot answer for you.
 
-**Use Codex for reviews.** Its sandbox makes `read_only` safe without questions. Claude has no sandbox, so a
-read-only Claude asks you before every command, and waits until you answer. The tool tells agents this.
+**Use Codex for reviews.** Its sandbox makes `read_only` safe without questions. The others have no sandbox, so
+read-only they ask you before every command, and wait until you answer. The tool tells agents this.
 
 ## Checked
 

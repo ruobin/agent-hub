@@ -79,6 +79,11 @@ The same table applies, with two differences:
 - Claude does not exit when the daemon dies. It carries on, so we stop it after the same 2 seconds. A turn
   that it finished by then is imported as `completed`.
 
+### With Antigravity
+
+Only Antigravity can read its history, so we start one for a moment. The history does not say how a turn ended, so
+a turn whose end we did not see is `interrupted`. See [antigravity.md](antigravity.md).
+
 ## After an agent crash
 
 If only the Codex process dies, every thread with a running turn is settled the same way, at once. All

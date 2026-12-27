@@ -23,7 +23,7 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "agent": { "type": "string", "enum": ["codex", "claude"] },
+                    "agent": { "type": "string", "enum": ["codex", "claude", "antigravity"] },
                     "task": { "type": "string", "description": "The whole task, with all it needs to know" },
                     "model": { "type": "string", "description": "Only if the user names one" },
                     "access": {
@@ -31,7 +31,7 @@ fn tools() -> Value {
                         "enum": ["read_only", "workspace", "full"],
                         "description": "What it may do without asking the user. Never more than you may. \
                             Use read_only for reviews and questions, and prefer codex for those: \
-                            claude must then ask the user before every command",
+                            the others must then ask the user before every command",
                     },
                     "share_folder": {
                         "type": "boolean",
@@ -45,7 +45,7 @@ fn tools() -> Value {
         {
             "name": wait,
             "description": "Wait until delegated tasks are done, and get their answers. If the time runs out \
-                first, you get how they stand; call it again to go on waiting.",
+                first, or after a few minutes, you get how they stand; call it again to go on waiting.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

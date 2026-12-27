@@ -41,7 +41,7 @@ text_enum!(
 text_enum!(
     /// Who runs a thread's agent.
     #[derive(Default)]
-    Provider { #[default] Codex = "codex", Claude = "claude" }
+    Provider { #[default] Codex = "codex", Claude = "claude", Antigravity = "antigravity" }
 );
 text_enum!(TurnStatus {
     Queued = "queued",

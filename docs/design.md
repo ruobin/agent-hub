@@ -8,9 +8,9 @@ or silently repeat work after a crash.
 **In the first version:** Codex threads, streaming output, approvals, stop, resume,
 crash recovery, and a command-line client.
 
-**Added since:** Claude, Git worktrees and delegation.
+**Added since:** Claude, Antigravity through ACP, Git worktrees and delegation.
 
-**Later:** ACP agents, a GPUI app.
+**Later:** a GPUI app, other ACP agents.
 
 **Not planned:** mobile apps, a relay for remote access, pull request tools, a browser
 UI, Windows. Leaving these out is what keeps the project small.
@@ -41,7 +41,8 @@ hub (CLI) ──WebSocket, 127.0.0.1──> hub daemon
                                      ├─ store: one SQLite writer thread
                                      ├─ session (one per active thread)
                                      ├─ codex app-server, one process shared by all Codex sessions
-                                     └─ claude, one process per Claude session
+                                     ├─ claude, one process per Claude session
+                                     └─ agy acp, one process per Antigravity session
 ```
 
 One crate and one binary, `hub`. `hub daemon` runs the server; the other subcommands
@@ -73,7 +74,7 @@ The core sends an adapter commands (start a turn, interrupt, answer, shut down) 
 
 An adapter must also answer one question after a restart: "did you receive this prompt?" Recovery depends on it. See [recovery.md](recovery.md).
 
-Claude fitted this without changing the commands or events. A new adapter needs `spawn` and `find_prompt`, and
+Claude and Antigravity fitted this without changing the commands or events. A new adapter needs `spawn` and `find_prompt`, and
 `src/child.rs` runs its process and keeps track of what that starts.
 
 ## Storage
@@ -121,11 +122,11 @@ Every queue is bounded.
 - Listen on `127.0.0.1` only. Clients need a random token from a file only the owner can read.
 - Reject WebSocket requests that carry a browser `Origin`, so a web page cannot connect.
 - By default Codex can write only inside the thread's folder and asks before going further.
-- Claude has no sandbox. The user's own "allow" rules apply, except in read-only threads. A project's
-  `.claude` settings are loaded too, so only open threads in trusted folders.
+- Claude and Antigravity have no sandbox. The user's own "allow" rules apply, except in read-only threads. A project's
+  own agent settings are loaded too, so only open threads in trusted folders.
   Full access is an explicit choice per thread.
 - An agent that may run any command can also run `hub`, and so answer approvals or start threads. Codex's
-  sandbox and Claude's questions guard against that; `--full-access` does not.
+  sandbox and the others' questions guard against that; `--full-access` does not.
 - Never log prompts, output or credentials at the default level. Logins stay with each
   provider's own CLI.
 

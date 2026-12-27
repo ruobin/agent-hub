@@ -83,7 +83,7 @@ struct New {
     /// The folder the agent works in
     #[arg(long, default_value = ".")]
     cwd: PathBuf,
-    /// Which agent runs the thread: codex or claude
+    /// Which agent runs the thread: codex, claude or antigravity
     #[arg(long, default_value = "codex", value_parser = provider)]
     provider: Provider,
     #[arg(long)]
@@ -108,10 +108,10 @@ struct New {
 }
 
 fn provider(name: &str) -> Result<Provider, String> {
-    [Provider::Codex, Provider::Claude]
+    [Provider::Codex, Provider::Claude, Provider::Antigravity]
         .into_iter()
         .find(|p| p.as_str() == name)
-        .ok_or_else(|| "use codex or claude".into())
+        .ok_or_else(|| "use codex, claude or antigravity".into())
 }
 
 #[tokio::main]

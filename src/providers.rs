@@ -1,5 +1,6 @@
 //! Sends each thread to the agent it was created for.
 
+use crate::acp::{self, AcpConfig};
 use crate::agent::{AgentHandle, Found};
 use crate::child::Leftovers;
 use crate::claude::{self, ClaudeConfig};
@@ -15,6 +16,7 @@ use std::sync::Arc;
 pub struct Providers {
     codex: Arc<Codex>,
     claude: ClaudeConfig,
+    antigravity: AcpConfig,
     program: PathBuf,
     home: PathBuf,
     store: Store,
@@ -26,8 +28,9 @@ impl Providers {
     pub async fn new(config: &Config, store: Store) -> Result<Arc<Self>> {
         let leftovers = Leftovers::stop(&store).await?;
         let codex = Codex::new(config.codex.clone(), store.clone(), config.home.clone());
+        let antigravity = config.antigravity.clone();
         let (claude, program, home) = (config.claude.clone(), config.program.clone(), config.home.clone());
-        Ok(Arc::new(Self { codex, claude, program, home, store, leftovers }))
+        Ok(Arc::new(Self { codex, claude, antigravity, program, home, store, leftovers }))
     }
 
     /// Waits for that. Returns whether nothing is certainly left.
@@ -43,6 +46,9 @@ impl Providers {
             Provider::Claude => {
                 claude::spawn(self.claude.clone(), self.store.clone(), thread, has_history, mcp)
             }
+            Provider::Antigravity => {
+                acp::spawn(self.antigravity.clone(), self.store.clone(), thread, has_history, mcp)
+            }
         }
     }
 
@@ -51,6 +57,9 @@ impl Providers {
         match thread.provider {
             Provider::Codex => codex::find_prompt(&self.codex, thread, message_id).await,
             Provider::Claude => claude::find_prompt(&self.claude, thread, message_id).await,
+            Provider::Antigravity => {
+                acp::find_prompt(&self.antigravity, &self.store, thread, message_id).await
+            }
         }
     }
 

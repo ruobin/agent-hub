@@ -16,6 +16,8 @@ use tokio::time::{Instant, timeout_at};
 /// Each task uses the user's plan, so one turn cannot go on starting them.
 const MAX_PER_TURN: u32 = 10;
 pub const MAX_WAIT: u64 = 600;
+/// Antigravity gives up on a tool after 3 minutes.
+const ANTIGRAVITY_WAIT: u64 = 150;
 /// Most of an answer is worth reading, but one agent should not flood another.
 const MAX_TEXT: usize = 20_000;
 
@@ -199,7 +201,10 @@ impl Hub {
         ids: Option<Vec<String>>,
         seconds: u64,
     ) -> Result<Value> {
-        let end = Instant::now() + Duration::from_secs(seconds.min(MAX_WAIT));
+        let id = parent.to_owned();
+        let thread = self.store.read(move |db, _| store::thread(db, &id)).await?.context("no such thread")?;
+        let longest = if thread.provider == Provider::Antigravity { ANTIGRAVITY_WAIT } else { MAX_WAIT };
+        let end = Instant::now() + Duration::from_secs(seconds.min(longest));
         let mut events = self.store.subscribe();
         loop {
             let children = self.children(parent, ids.clone()).await?;

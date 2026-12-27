@@ -149,8 +149,8 @@ streaming. SQLite writes whole 4 KB pages, so slow text cannot get near 5 withou
 ## Later
 
 3. **Claude (done 2026-12-27).** See [claude.md](claude.md).
-4. **ACP.** One adapter for several agents, such as Kiro and fx, using the
-   `agent-client-protocol` crate.
+4. **ACP (Antigravity done 2026-12-27).** See [antigravity.md](antigravity.md). Other ACP agents, such as Kiro
+   and fx, need their own flags and checks. We use a few messages, so no protocol crate.
 5. **Delegation (done 2026-12-27).** See [delegation.md](delegation.md).
 6. **Git worktrees (done 2026-12-27).** See [worktrees.md](worktrees.md).
 7. **GPUI app,** a window fed by a local WebSocket, as in `gpui-trading-desk`.

@@ -28,6 +28,11 @@ path = "src/bin/fake_codex.rs"
 name = "fake-claude"
 path = "src/bin/fake_claude.rs"
 
+# And for Antigravity.
+[[bin]]
+name = "fake-antigravity"
+path = "src/bin/fake_antigravity.rs"
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }

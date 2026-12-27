@@ -33,6 +33,8 @@ fn start(dir: &std::path::Path, crash_at: &str) -> Child {
         .env("AGENT_HUB_CRASH_AT", crash_at)
         .env("CLAUDE_CONFIG_DIR", dir)
         .env("FAKE_CLAUDE", dir)
+        .env("AGENT_HUB_ANTIGRAVITY", env!("CARGO_BIN_EXE_fake-antigravity"))
+        .env("FAKE_ANTIGRAVITY", dir)
         .env("FAKE_CODEX", dir)
         .env("AGENT_HUB_IDLE_SECONDS", std::fs::read_to_string(dir.join("idle")).unwrap_or("300".into()))
         .stdout(Stdio::null())
@@ -166,8 +168,8 @@ impl Crash {
     }
 }
 
-/// Runs each of these with Codex and with Claude.
-macro_rules! with_both {
+/// Runs each of these with every agent.
+macro_rules! with_all {
     ($($name:ident),+ $(,)?) => {
         mod codex {
             $(#[tokio::test] async fn $name() { super::$name(super::Provider::Codex).await })+
@@ -175,10 +177,13 @@ macro_rules! with_both {
         mod claude {
             $(#[tokio::test] async fn $name() { super::$name(super::Provider::Claude).await })+
         }
+        mod antigravity {
+            $(#[tokio::test] async fn $name() { super::$name(super::Provider::Antigravity).await })+
+        }
     };
 }
 
-with_both!(
+with_all!(
     c1_before_the_prompt_is_saved,
     c2_while_queued,
     c3_before_the_prompt_is_written,
@@ -278,7 +283,9 @@ async fn c7_after_the_agent_finished_unseen(p: Provider) {
     c.send(&new_id()).await.unwrap();
     c.until("text", |s| s.items.iter().any(|i| i.text == "first ")).await;
     c.crash();
-    let snap = c.over(TurnStatus::Completed).await;
+    // Antigravity's history has the words, but does not say that they were the last.
+    let known = p != Provider::Antigravity;
+    let snap = c.over(if known { TurnStatus::Completed } else { TurnStatus::Interrupted }).await;
     assert_eq!((snap.items.len(), snap.items[0].text.as_str()), (1, "first second"));
     assert_eq!(c.counts(), (1, 1));
 }
@@ -913,4 +920,83 @@ async fn whoever_watches_a_thread_sees_what_its_delegates_need() {
     c.over(TurnStatus::Interrupted).await;
     c.thread = parent;
     c.over(TurnStatus::Interrupted).await;
+}
+
+#[tokio::test]
+async fn antigravity_takes_answers_stops_and_resumes() {
+    let mut c = Crash::with_idle(Provider::Antigravity, "ask", "", "1").await;
+    for (n, decision) in ["accept", "accept_for_session", "decline"].into_iter().enumerate() {
+        c.send(&new_id()).await.unwrap();
+        let approval = c.until("the approval", |s| !s.approvals.is_empty()).await.approvals.remove(0);
+        assert_eq!((approval.kind, approval.detail.as_str()), (ItemKind::Command, "rm thing"));
+        assert_eq!(approval.reason.as_deref(), Some("a summary"));
+        let answer = json!({ "approval_id": approval.id, "decision": decision });
+        c.client().await.call::<serde_json::Value>("approval.answer", answer).await.unwrap();
+        eventually("the answer", async || (c.log("answers").len() > n).then_some(())).await;
+        c.stop().await;
+    }
+    let chosen = |id: &str| json!({ "outcome": "selected", "optionId": id }).to_string();
+    assert_eq!(c.log("answers"), [chosen("yes"), chosen("yes"), chosen("no")]);
+
+    let pid: i32 = c.log("starts")[0].parse().unwrap();
+    eventually("it to close", async || (!running(pid)).then_some(())).await;
+    c.mode("finish");
+    c.send(&new_id()).await.unwrap();
+    let snap = c.until("the next turn", |s| s.turns.len() == 4 && s.turns[3].status.is_over()).await;
+    assert_eq!(
+        (snap.turns[3].status, snap.items.last().unwrap().text.as_str()),
+        (TurnStatus::Completed, "first second")
+    );
+    assert_eq!(c.log("opened"), ["new []", "resume []"]);
+
+    // It never goes on without its history.
+    let pid: i32 = c.log("starts")[1].parse().unwrap();
+    eventually("it to close", async || (!running(pid)).then_some(())).await;
+    std::fs::remove_file(c.dir.path().join(format!("session-{}", snap.thread.native_id.unwrap()))).unwrap();
+    c.send(&new_id()).await.unwrap();
+    let snap = c.until("the last turn", |s| s.turns.len() == 5 && s.turns[4].status.is_over()).await;
+    assert_eq!(snap.turns[4].status, TurnStatus::Failed);
+    assert!(snap.turns[4].error.as_ref().unwrap().contains("no longer has this thread's history"));
+}
+
+#[tokio::test]
+async fn antigravity_is_stopped_if_it_does_not_stop() {
+    let mut c = Crash::new(Provider::Antigravity, "run a command", "").await;
+    c.send(&new_id()).await.unwrap();
+    let (agent, sleep) = command_pids(&mut c).await;
+    c.mode("ignore stop");
+    c.stop().await;
+    c.over(TurnStatus::Interrupted).await;
+    assert!(!running(agent) && !running(sleep), "something survived");
+}
+
+#[tokio::test]
+async fn antigravity_gets_the_threads_settings() {
+    let mut c = Crash::new(Provider::Antigravity, "finish", "").await;
+    let cwd = c.dir.path().to_owned();
+    let new = async |c: &mut Crash, more: serde_json::Value| {
+        let mut p = json!({ "id": new_id(), "provider": "antigravity", "cwd": cwd });
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        c.thread = c.client().await.call::<Thread>("thread.new", p).await.unwrap().id;
+        c.send(&new_id()).await.unwrap();
+        c.until("the end", |s| s.turns.first().is_some_and(|t| t.status.is_over())).await.turns.remove(0)
+    };
+    // The user's own "allow" rules must not count in a read-only thread.
+    new(&mut c, json!({ "access": "read_only", "delegate": true })).await;
+    let own = c.dir.path().canonicalize().unwrap().join("home/antigravity");
+    assert_eq!(c.log("args"), [format!("acp --gemini-dir {}", own.display())]);
+    assert!(c.log("settings")[0].contains("\"default\"") && c.log("opened")[0].contains("agent-hub"));
+    new(&mut c, json!({ "access": "workspace", "model": "m", "effort": "low" })).await;
+    assert_eq!(c.log("args")[1], "acp");
+    let settings = c.log("settings")[1..].join(" ");
+    assert!(
+        ["accept-edits", "\"modelId\":\"m\"", "\"value\":\"low\""].iter().all(|s| settings.contains(s)),
+        "{settings}"
+    );
+    new(&mut c, json!({ "access": "full" })).await;
+    assert_eq!(c.log("args")[2], "acp --dangerously-skip-permissions");
+
+    let turn = new(&mut c, json!({ "access": "workspace", "model": "nonsense" })).await;
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert!(turn.error.unwrap().contains("Unknown model ID: nonsense. Run agy models"));
 }

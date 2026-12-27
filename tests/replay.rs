@@ -1,5 +1,6 @@
 //! Runs the whole daemon against recorded Codex sessions.
 
+use agent_hub::acp::AcpConfig;
 use agent_hub::claude::ClaudeConfig;
 use agent_hub::client::Client;
 use agent_hub::codex::SessionConfig;
@@ -101,6 +102,11 @@ fn config(home: &std::path::Path, recording: &str, setup: Setup) -> Config {
         idle: setup.idle,
         program: "false".into(),
         max_delegated: 4,
+        antigravity: AcpConfig {
+            program: "false".into(),
+            read_only_dir: home.to_owned(),
+            stop_timeout: Duration::from_secs(1),
+        },
         claude: ClaudeConfig {
             program: "false".into(),
             config_dir: home.to_owned(),

@@ -1,5 +1,6 @@
 //! agent-hub: a local daemon that runs coding agents side by side. See `docs/design.md`.
 
+pub mod acp;
 pub mod actor;
 pub mod agent;
 pub mod api;
