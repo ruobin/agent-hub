@@ -61,5 +61,6 @@ a few small prompts.
 | [docs/antigravity.md](docs/antigravity.md) | How the ACP adapter drives `agy`, and what your settings change |
 | [docs/worktrees.md](docs/worktrees.md) | Giving each thread its own copy of a repository |
 | [docs/delegation.md](docs/delegation.md) | Letting an agent give work to another |
+| [docs/gui.md](docs/gui.md) | The proposed desktop app |
 | [docs/plan.md](docs/plan.md) | Build order, experiment results, and the go/no-go test |
 | `experiments/` | The scripts behind those results |

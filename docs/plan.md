@@ -153,4 +153,4 @@ streaming. SQLite writes whole 4 KB pages, so slow text cannot get near 5 withou
    and fx, need their own flags and checks. We use a few messages, so no protocol crate.
 5. **Delegation (done 2026-12-27).** See [delegation.md](delegation.md).
 6. **Git worktrees (done 2026-12-27).** See [worktrees.md](worktrees.md).
-7. **GPUI app,** a window fed by a local WebSocket, as in `gpui-trading-desk`.
+7. **Desktop app (proposed).** See [gui.md](gui.md).
