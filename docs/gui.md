@@ -34,7 +34,7 @@ The next prompt continues that same session, with the access and model chosen he
 |---|---|---|
 | Claude | all, in about a second for 455 files | Hides sessions that a program started, unless asked |
 | Codex | all, in about 3 seconds for 571 | Continues with the session's model. If that is gone, import again with another |
-| Antigravity | one folder at a time, in about 5 seconds | No times for single turns. Cannot be read-only, or be imported twice |
+| Antigravity | one folder at a time, in about 5 seconds | The window fills in the open thread's folder, or the latest. No times for single turns. Cannot be read-only, or be imported twice |
 
 Importing again adds the turns that were made elsewhere since. A session that is open in two places at once
 can go wrong, so the window warns about those used in the last 15 minutes.

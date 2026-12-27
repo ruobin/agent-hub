@@ -20,6 +20,8 @@ pub struct Importer {
     folder: Entity<InputState>,
     model: Entity<InputState>,
     folders: Vec<String>,
+    /// Filled in for Antigravity, which needs one. It goes again with the choice of another agent.
+    filled_in: Option<String>,
     scripted: bool,
     access: Access,
     /// The number of the latest search. Answers to those before it no longer matter.
@@ -62,6 +64,7 @@ impl Importer {
             folder,
             model,
             folders,
+            filled_in: None,
             scripted: false,
             access: Access::Workspace,
             search: 0,
@@ -72,6 +75,23 @@ impl Importer {
             first: None,
             _typing: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn fill_in_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.folder.read(cx).value().to_string();
+        let new = if self.provider == Provider::Antigravity {
+            if !now.trim().is_empty() {
+                return;
+            }
+            self.filled_in = self.folders.first().cloned();
+            self.filled_in.clone()
+        } else {
+            // What the user wrote stays.
+            self.filled_in.take().filter(|f| *f == now).map(|_| String::new())
+        };
+        if let Some(new) = new {
+            self.folder.update(cx, |input, cx| input.set_value(new, window, cx));
         }
     }
 
@@ -202,9 +222,10 @@ impl Render for Importer {
         let mut agents = h_flex().gap_2();
         for p in [Provider::Codex, Provider::Claude, Provider::Antigravity] {
             let button = choice(agent(p), self.provider == p, cx).disabled(busy);
-            agents = agents.child(button.on_click(cx.listener(move |this, _, _, cx| {
+            agents = agents.child(button.on_click(cx.listener(move |this, _, window, cx| {
                 this.provider = p;
                 this.chosen.clear();
+                this.fill_in_folder(window, cx);
                 if p == Provider::Antigravity && this.access == Access::ReadOnly {
                     this.access = Access::Workspace;
                 }

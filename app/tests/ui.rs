@@ -626,3 +626,17 @@ fn imports_the_chosen_sessions_and_opens_the_first(cx: &mut TestAppContext) {
     assert!(app.desk.read_with(app.cx, |d, _| d.importer().is_none()));
     assert_eq!(app.desk.read_with(app.cx, |d, _| d.selected().map(str::to_owned)).as_deref(), Some("new-x"));
 }
+
+#[gpui_kit::test]
+fn antigravity_starts_with_the_folder_of_the_open_thread(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "completed", 1)]);
+    app.send(opened("a", vec![], vec![], false));
+    app.click("import");
+    app.asked();
+    let last = |app: &mut App| app.asked().pop().unwrap();
+    app.click("Antigravity");
+    assert!(last(&mut app).contains(r#"provider: Antigravity, folder: Some("/w")"#));
+    app.click("Codex");
+    assert!(last(&mut app).contains("provider: Codex, folder: None"), "it was not the user's choice");
+}
