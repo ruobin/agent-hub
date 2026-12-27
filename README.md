@@ -79,3 +79,7 @@ a few small prompts.
 | [docs/gui.md](docs/gui.md) | The desktop app, and what the daemon offers it |
 | [docs/plan.md](docs/plan.md) | Build order, experiment results, and the go/no-go test |
 | `experiments/` | The scripts behind those results |
+
+## License
+
+MIT, see [LICENSE](LICENSE). The recordings in `tests/fixtures` have [their own](tests/fixtures/LICENSE).

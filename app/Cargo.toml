@@ -2,6 +2,7 @@
 name = "agent-hub-app"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.100"
 description = "A window for the agent-hub daemon"
 publish = false
