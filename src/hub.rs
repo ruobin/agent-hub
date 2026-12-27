@@ -88,6 +88,16 @@ impl Config {
     }
 }
 
+/// The IDs and the first prompt of a copied thread.
+#[derive(serde::Deserialize)]
+pub struct Fork {
+    pub id: String,
+    pub turn_id: String,
+    pub prompt: String,
+    /// In a new worktree, not in the same folder.
+    pub worktree: bool,
+}
+
 pub struct Hub {
     pub store: Store,
     pub(crate) config: Arc<Config>,
@@ -95,6 +105,8 @@ pub struct Hub {
     pub(crate) delegating: tokio::sync::Mutex<()>,
     /// Held while a session is imported.
     pub(crate) importing: tokio::sync::Mutex<()>,
+    /// Held while a thread is copied.
+    forking: tokio::sync::Mutex<()>,
     pub(crate) usage: crate::usage::Cache,
     pub(crate) providers: Arc<Providers>,
     outputs: Outputs,
@@ -137,6 +149,7 @@ impl Hub {
             config: Arc::new(config),
             delegating: Default::default(),
             importing: Default::default(),
+            forking: Default::default(),
             usage: Default::default(),
             providers,
             outputs: Default::default(),
@@ -223,6 +236,46 @@ impl Hub {
         .await?
     }
 
+    /// Copies a thread's conversation as it is now, also while its agent works, and gives the copy a prompt.
+    /// Asking again with the same IDs changes nothing.
+    pub async fn fork(self: &Arc<Self>, from: String, new: Fork) -> Result<Thread> {
+        if new.prompt.trim().is_empty() {
+            bail!("the prompt is empty");
+        }
+        let _one_at_a_time = self.forking.lock().await;
+        let (id, source) = (new.id.clone(), from.clone());
+        let read = self.store.read(move |db, _| {
+            Ok((store::thread(db, &id)?, store::thread(db, &source)?, store::has_history(db, &source)?))
+        });
+        let (old, source, has_history) = read.await?;
+        let thread = match old {
+            Some(old) if old.forked_from.as_ref().is_some_and(|o| o.thread_id == from) => old,
+            Some(_) => bail!("thread {} already exists", new.id),
+            None => {
+                let source = source.with_context(|| format!("no thread {from}"))?;
+                let native_id = source.native_id.filter(|_| has_history);
+                let native_id =
+                    native_id.context("the agent has not begun yet, so there is nothing to copy")?;
+                let thread = Thread {
+                    id: new.id,
+                    forked_from: Some(Origin { thread_id: from, native_id, cwd: source.cwd.clone() }),
+                    native_id: None,
+                    worktree: None,
+                    parent_turn: None,
+                    title: None,
+                    ..source
+                };
+                if new.worktree {
+                    self.new_thread_in_worktree(thread, None).await?
+                } else {
+                    self.new_thread(thread).await?
+                }
+            }
+        };
+        self.send(&thread.id, new.turn_id, new.prompt, false).await?;
+        Ok(thread)
+    }
+
     /// Deletes the folder of a thread's worktree, unless that would lose something. Keeps the branch.
     pub async fn remove_worktree(&self, thread_id: &str, ignored: bool) -> Result<Worktree> {
         self.ask(thread_id, |reply| Request::RemoveWorktree { ignored, reply }).await
@@ -241,11 +294,11 @@ impl Hub {
             .await
     }
 
-    pub async fn send(&self, thread_id: &str, turn_id: String, prompt: String) -> Result<Turn> {
+    pub async fn send(&self, thread_id: &str, turn_id: String, prompt: String, now: bool) -> Result<Turn> {
         if prompt.trim().is_empty() {
             bail!("the prompt is empty");
         }
-        self.ask(thread_id, |reply| Request::Send { turn_id, prompt, reply }).await
+        self.ask(thread_id, |reply| Request::Send { turn_id, prompt, now, reply }).await
     }
 
     /// Stops the thread, and then everything it delegated.

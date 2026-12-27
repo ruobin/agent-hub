@@ -8,6 +8,8 @@ It borrows ideas from [T3 Code](https://github.com/pingdotgg/t3code) but is a ne
 program, not a port. It is not affiliated with T3 Tools.
 
 - **Many agents at once,** each in its own thread, with approvals, stop and resume.
+- **Talk to an agent while it works:** bring a prompt into the running work, queue it, or give it to a copy of the
+  agent that works alongside.
 - **Crash recovery:** if the daemon or an agent dies, each turn is settled by checking the agent's own history.
   No prompt is lost or repeated silently.
 - **Delegation:** an agent can give work to another, also from another provider.
@@ -34,6 +36,8 @@ hub new --cwd ~/some/project --delegate # its agent may give work to other agent
 hub send 3f2a "Explain this project"    # the first few characters of an ID are enough
 hub watch 3f2a                          # recent turns, then live
 hub approve 91bc                        # or --deny, or --session
+hub send 3f2a --now "Skip the tests"    # reaches the agent while it works
+hub fork 3f2a "Try it with SQLite"      # a copy of the conversation, in a new worktree
 hub stop 3f2a                           # also drops waiting prompts
 hub retry 3f2a                          # send the last prompt again, if it did not complete
 hub list                                # --archived for the hidden ones
@@ -47,7 +51,7 @@ hub archive 3f2a                        # hide a finished thread; --undo shows i
 `hub quit` stops the daemon and its agents.
 
 **The window** is a separate program. It shows threads, answers approvals, sends and stops prompts, starts new
-threads, imports old sessions and draws the map. It starts the daemon if none is running, and notifies you when a thread needs you or ends.
+threads and copies, imports old sessions, draws the map, and shows how much of your plans is used. It starts the daemon if none is running, and notifies you when a thread needs you or ends.
 
 ```bash
 app/install.command                     # puts "Agent Hub" in Applications; the first build takes several minutes

@@ -46,7 +46,14 @@ pub fn open_thread(t: &Thread, mcp: Option<&McpServer>) -> (&'static str, Value)
         p.insert("config".into(), json!({ "mcp_servers": { SERVER_NAME: server } }));
     }
     match &t.native_id {
-        None => ("thread/start", p.into()),
+        None => match &t.forked_from {
+            None => ("thread/start", p.into()),
+            Some(origin) => {
+                p.insert("threadId".into(), json!(origin.native_id));
+                p.insert("excludeTurns".into(), json!(true));
+                ("thread/fork", p.into())
+            }
+        },
         Some(id) => {
             p.insert("threadId".into(), json!(id));
             // Otherwise Codex sends the whole history, which we already have.
@@ -97,6 +104,13 @@ pub fn start_turn(thread: &str, message_id: &str, text: &str, effort: Option<&st
     if let Some(effort) = effort {
         p["effort"] = json!(effort);
     }
+    p
+}
+
+/// Adds a prompt to a turn that runs. Fails if that is over.
+pub fn steer(thread: &str, turn: &str, message_id: &str, text: &str) -> Value {
+    let mut p = start_turn(thread, message_id, text, None);
+    p["expectedTurnId"] = json!(turn);
     p
 }
 

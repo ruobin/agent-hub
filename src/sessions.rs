@@ -69,6 +69,7 @@ impl Hub {
                             worktree: None,
                             delegate: false,
                             parent_turn: None,
+                            forked_from: None,
                             title: past.title,
                         };
                         tx.add_thread(&thread)?;

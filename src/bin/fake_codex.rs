@@ -117,6 +117,11 @@ fn main() {
                 let thread = format!("thread-{}", uuid::Uuid::new_v4());
                 say(json!({ "id": id, "result": { "thread": { "id": thread } } }));
             }
+            "thread/fork" => {
+                fake.log("forks", thread);
+                let thread = format!("thread-{}", uuid::Uuid::new_v4());
+                say(json!({ "id": id, "result": { "thread": { "id": thread } } }));
+            }
             "thread/resume" if fake.history(thread).is_none() => say(missing),
             "thread/resume" => say(json!({ "id": id, "result": { "thread": { "id": thread } } })),
             // Two pages of each, in the mode for looking at old sessions.
@@ -160,6 +165,28 @@ fn main() {
                 None => say(missing),
             },
             "turn/start" => fake.turn(id, p),
+            "turn/steer" => {
+                let prompt = p["clientUserMessageId"].as_str().unwrap();
+                let mode = fake.mode();
+                fake.log("prompts", prompt);
+                let done = || {
+                    let turn = json!({ "id": p["expectedTurnId"], "status": "completed" });
+                    notify("turn/completed", json!({ "threadId": thread, "turn": turn }));
+                };
+                if mode == "join" {
+                    fake.log("commands", prompt);
+                    say(json!({ "id": id, "result": { "turnId": p["expectedTurnId"] } }));
+                    let user = json!({ "type": "userMessage", "id": "v", "clientId": prompt, "content": [] });
+                    let item = |item: Value| json!({ "threadId": thread, "turnId": p["expectedTurnId"], "item": item });
+                    notify("item/completed", item(user));
+                    let text = json!({ "type": "agentMessage", "id": "m", "text": "first second" });
+                    notify("item/completed", item(text));
+                    done();
+                } else if mode == "next" {
+                    done();
+                    say(json!({ "id": id, "error": { "message": "no active turn to steer" } }));
+                }
+            }
             "turn/interrupt" => {
                 say(json!({ "id": id, "result": {} }));
                 if fake.mode() != "ignore stop" {

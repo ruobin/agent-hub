@@ -60,7 +60,7 @@ impl Test {
     }
 
     async fn send(&self, prompt: &str) -> Turn {
-        self.hub.send(&self.thread, new_id(), prompt.into()).await.unwrap()
+        self.hub.send(&self.thread, new_id(), prompt.into(), false).await.unwrap()
     }
 
     /// Waits for the first event that `f` accepts.
@@ -128,6 +128,7 @@ async fn new_thread(hub: &Hub, cwd: &std::path::Path) -> String {
         worktree: None,
         delegate: false,
         parent_turn: None,
+        forked_from: None,
         title: None,
     };
     hub.new_thread(thread).await.unwrap().id
@@ -258,7 +259,7 @@ async fn an_agent_that_cannot_start_fails_the_prompt() {
     for (program, why) in [("/does/not/exist", "cannot start"), ("/usr/bin/false", "exited while starting")] {
         let mut t = Test::new("simple", Setup { program: program.into(), ..Setup::default() }).await;
         let id = new_id();
-        t.hub.send(&t.thread, id.clone(), "hello".into()).await.unwrap();
+        t.hub.send(&t.thread, id.clone(), "hello".into(), false).await.unwrap();
         let turn = t.status(&id, TurnStatus::Failed).await;
         assert!(turn.error.as_ref().unwrap().contains(why), "{turn:?}");
     }
@@ -269,11 +270,11 @@ async fn a_repeated_request_sends_one_prompt() {
     let mut t = Test::new("simple", Setup::default()).await;
     let id = new_id();
     for _ in 0..2 {
-        t.hub.send(&t.thread, id.clone(), "hello".into()).await.unwrap();
+        t.hub.send(&t.thread, id.clone(), "hello".into(), false).await.unwrap();
     }
     t.status(&id, TurnStatus::Completed).await;
     assert_eq!(t.snapshot().await.turns.len(), 1);
-    assert!(t.hub.send(&t.thread, id, "something else".into()).await.is_err());
+    assert!(t.hub.send(&t.thread, id, "something else".into(), false).await.is_err());
 }
 
 #[tokio::test]

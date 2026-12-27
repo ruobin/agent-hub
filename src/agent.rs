@@ -9,6 +9,11 @@ pub enum AgentCommand {
         message_id: String,
         text: String,
     },
+    /// Bring this into the turn that runs. There is at most one at a time until `Joined` or the end of the turn.
+    Add {
+        message_id: String,
+        text: String,
+    },
     /// End the turn and stop its commands. Answered with `TurnEnded` or `Exited`.
     Interrupt,
     Answer {
@@ -25,6 +30,10 @@ pub enum AgentEvent {
     },
     TurnStarted {
         native_id: String,
+    },
+    /// The agent has taken up what was added.
+    Joined {
+        message_id: String,
     },
     ItemStarted(AgentItem),
     TextDelta {
@@ -46,9 +55,12 @@ pub enum AgentEvent {
     ApprovalClosed {
         key: String,
     },
+    /// What was added and has not joined by now was not taken up in this turn.
     TurnEnded {
         status: TurnStatus,
         error: Option<String>,
+        /// What was added, if the agent goes on with that by itself, as a turn of its own.
+        next: Option<String>,
     },
     /// Always the last event. `error` is empty after a requested shutdown.
     Exited {

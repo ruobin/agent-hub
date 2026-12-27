@@ -28,6 +28,8 @@ with `hub retry`, or just carry on.
 3. Send `turn/start` with the turn's ID as `clientUserMessageId`.
 4. When Codex names the turn, save its ID and mark ours `running`.
 
+A prompt sent into a running turn is saved as an item instead. See [gui.md](gui.md#while-an-agent-works).
+
 Step 2 matters most. A turn still marked `queued` was certainly never sent.
 
 ## After a daemon crash

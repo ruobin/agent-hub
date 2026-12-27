@@ -71,6 +71,8 @@ impl Fake {
         // Read the mode first: tests change it as soon as they see the prompt logged.
         let mode = self.mode();
         let session = &params["sessionId"];
+        // It drops the first request and goes on under the second.
+        self.end("end_turn");
         self.prompt = Some(id.clone());
         let link = params["prompt"][1]["uri"].as_str().unwrap();
         self.log("prompts", link);
@@ -135,7 +137,10 @@ impl Fake {
         let known = session.is_string() && self.file("session", session).exists();
         let result = match method {
             "initialize" => json!({ "protocolVersion": 1 }),
-            "session/new" => {
+            "session/new" | "session/fork" => {
+                if method == "session/fork" {
+                    self.log("forks", params["sessionId"].as_str().unwrap());
+                }
                 let session = json!(agent_hub::model::new_id());
                 std::fs::write(self.file("session", &session), "").unwrap();
                 self.log("opened", &format!("new {}", params["mcpServers"]));

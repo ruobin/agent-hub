@@ -36,9 +36,20 @@ enum Command {
         /// Return at once instead of following the answer
         #[arg(long)]
         detach: bool,
+        /// If the agent is working, bring this into that work instead of waiting for its end
+        #[arg(long)]
+        now: bool,
         /// Also show what commands print
         #[arg(long)]
         output: bool,
+    },
+    /// Copy a conversation, also while its agent works, and send the copy a prompt. Both then run side by side
+    Fork {
+        thread: String,
+        prompt: String,
+        /// Work in the same folder, instead of a new worktree made from the last commit
+        #[arg(long)]
+        same_folder: bool,
     },
     /// Send a thread's last prompt again, if it did not complete
     Retry {
@@ -208,6 +219,7 @@ async fn run(command: Command) -> Result<ExitCode> {
                 worktree: None,
                 delegate: new.delegate,
                 parent_turn: None,
+                forked_from: None,
                 title: None,
             };
             let thread: Thread = if new.worktree {
@@ -226,7 +238,7 @@ async fn run(command: Command) -> Result<ExitCode> {
                 }
             }
         }
-        Command::Send { thread, prompt, detach, output } => {
+        Command::Send { thread, prompt, detach, now, output } => {
             let thread_id = find(&mut hub, "thread", &thread).await?;
             let mut view = View { output, ..View::default() };
             if !detach {
@@ -235,10 +247,22 @@ async fn run(command: Command) -> Result<ExitCode> {
                 view.skip(&snap);
             }
             let turn_id = new_id();
-            let request = json!({ "thread_id": thread_id, "turn_id": turn_id, "prompt": prompt });
-            let _: Turn = hub.call("turn.send", request).await?;
+            let request = json!({ "thread_id": thread_id, "turn_id": turn_id, "prompt": prompt, "now": now });
+            let turn: Turn = hub.call("turn.send", request).await?;
             if !detach {
-                return view.follow(&mut hub, Some(&turn_id)).await;
+                view.skipped.remove(&turn.id);
+                view.added = Some(turn_id).filter(|id| *id != turn.id);
+                return view.follow(&mut hub, Some(&turn.id)).await;
+            }
+        }
+        Command::Fork { thread, prompt, same_folder } => {
+            let from = find(&mut hub, "thread", &thread).await?;
+            let request = json!({ "from": from, "id": new_id(), "turn_id": new_id(), "prompt": prompt,
+                "worktree": !same_folder });
+            let thread: Thread = hub.call("thread.fork", request).await?;
+            println!("{}", thread.id);
+            if let Some(w) = &thread.worktree {
+                eprintln!("branch {} in {}", clean(&w.branch), clean(&w.path));
             }
         }
         Command::Retry { thread, output } => {
@@ -410,6 +434,8 @@ struct View {
     output: bool,
     /// Turns that were there before, which `send` does not show.
     skipped: HashSet<String>,
+    /// What `send` added to a turn that ran, until the agent takes it up.
+    added: Option<String>,
     kinds: HashMap<String, ItemKind>,
     /// Items whose text was already printed as it streamed.
     streamed: HashSet<String>,
@@ -420,6 +446,9 @@ struct View {
 impl View {
     fn skip(&mut self, snap: &Snapshot) {
         self.thread = snap.thread.id.clone();
+        // Of a turn that runs, only what is new.
+        self.kinds = snap.items.iter().map(|i| (i.id.clone(), i.kind)).collect();
+        self.streamed = snap.items.iter().filter(|i| !i.text.is_empty()).map(|i| i.id.clone()).collect();
         self.skipped = snap.turns.iter().map(|t| t.id.clone()).collect();
     }
 
@@ -474,6 +503,7 @@ impl View {
 
     /// Follows the thread, or only until `until` ends.
     async fn follow(&mut self, hub: &mut Client, until: Option<&str>) -> Result<ExitCode> {
+        let mut until = until.map(str::to_owned);
         loop {
             let envelope = hub.event().await?;
             if envelope.thread_id != self.thread && !matches!(envelope.event, Event::Lagged) {
@@ -490,7 +520,14 @@ impl View {
                     }
                     if turn.status.is_over() {
                         self.end(&turn);
-                        if until == Some(&turn.id) {
+                        if until.as_ref() == Some(&turn.id) {
+                            // Too late for that turn, so it runs as the next one.
+                            if let Some(added) = self.added.take()
+                                && turn.status != TurnStatus::Interrupted
+                            {
+                                until = Some(added);
+                                continue;
+                            }
                             let ok = turn.status == TurnStatus::Completed;
                             return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
                         }
@@ -539,6 +576,15 @@ impl View {
         let over = item.status != ItemStatus::InProgress;
         match item.kind {
             ItemKind::Reasoning => {}
+            ItemKind::Prompt => {
+                if first {
+                    self.line();
+                    println!("> {}", clean(&item.text));
+                }
+                if item.status == ItemStatus::Completed && self.added.as_ref() == Some(&item.id) {
+                    self.added = None;
+                }
+            }
             ItemKind::Message => {
                 if over && !self.streamed.contains(&item.id) && !item.text.is_empty() {
                     self.line();

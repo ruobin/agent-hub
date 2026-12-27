@@ -65,18 +65,19 @@ are clients. The window is a crate of its own, in `app/`.
 |---|---|
 | Thread | One conversation, tied to a provider and a folder |
 | Turn | One prompt and everything the agent does until it stops |
-| Item | One piece of a turn: a message, reasoning, a command, a file change |
+| Item | One piece of a turn: a message, reasoning, a command, a file change, a prompt that the user added |
 | Session | A thread open at a live agent process |
 
 ## Adapter interface
 
-The core sends an adapter commands (start a turn, interrupt, answer, shut down) and receives events
+The core sends an adapter commands (start a turn, add to it, interrupt, answer, shut down) and receives events
 (text, items, approvals, turn ended, exited). Both are plain channels; see `src/agent.rs`.
 
 An adapter must also answer one question after a restart: "did you receive this prompt?" Recovery depends on it. See [recovery.md](recovery.md).
 
-Claude and Antigravity fitted this without changing the commands or events. A new adapter needs `spawn` and `find_prompt`, plus
-`sessions` and `session` to import from it (`src/sessions.rs`). `src/child.rs` runs its process and keeps track of what that starts.
+Claude and Antigravity fitted this without changing the commands or events. A new adapter needs `spawn`, which also copies a
+conversation if the thread has `forked_from`, and `find_prompt`. To import from it, it also needs `sessions` and `session`
+(`src/sessions.rs`), and `usage` to show its plan (`src/usage.rs`). `src/child.rs` runs its process and keeps track of what that starts.
 
 ## Storage
 
@@ -84,7 +85,7 @@ Everything lives in `~/.agent-hub`, readable only by the owner. SQLite runs in W
 
 | Table | Holds |
 |---|---|
-| `thread` | Folder, model, access, native thread ID, the turn that delegated it |
+| `thread` | Folder, model, access, native thread ID, the turn that delegated it, the thread it was copied from |
 | `turn` | Prompt, status, native turn ID |
 | `item` | Type, status, final text, name of its output file, times, the subagent that started it |
 | `item_chunk` | Streaming text not yet folded into its item |

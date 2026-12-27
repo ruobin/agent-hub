@@ -136,6 +136,8 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
         thread_id: String,
         turn_id: String,
         prompt: String,
+        #[serde(default)]
+        now: bool,
     }
     #[derive(Deserialize)]
     struct ThreadId {
@@ -203,6 +205,16 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
             let p: InWorktree = params(p)?;
             json!(hub.new_thread_in_worktree(p.thread, p.branch).await?)
         }
+        "thread.fork" => {
+            #[derive(Deserialize)]
+            struct ForkOf {
+                from: String,
+                #[serde(flatten)]
+                new: crate::hub::Fork,
+            }
+            let p: ForkOf = params(p)?;
+            json!(hub.fork(p.from, p.new).await?)
+        }
         "thread.remove_worktree" => {
             let p: RemoveWorktree = params(p)?;
             json!(hub.remove_worktree(&p.thread_id, p.ignored).await?)
@@ -244,7 +256,7 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
         "thread.stop" => json!(hub.stop(&params::<ThreadId>(p)?.thread_id).await?),
         "turn.send" => {
             let p: Send = params(p)?;
-            json!(hub.send(&p.thread_id, p.turn_id, p.prompt).await?)
+            json!(hub.send(&p.thread_id, p.turn_id, p.prompt, p.now).await?)
         }
         "delegate.start" => {
             let p: Delegate = params(p)?;

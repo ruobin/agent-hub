@@ -2,7 +2,7 @@
 
 use agent_hub::codex::protocol::*;
 use agent_hub::delegation::McpServer;
-use agent_hub::model::{Access, Decision, Provider, Thread};
+use agent_hub::model::{Access, Decision, Origin, Provider, Thread};
 use serde_json::Value;
 
 fn check(file: &str, sent: &Value) {
@@ -39,11 +39,18 @@ fn requests_match_the_schema() {
     check("ThreadTurnsListParams", &newest_turn("t"));
     check("ThreadReadParams", &read_thread("t"));
     check("ThreadUnsubscribeParams", &unsubscribe("t"));
+    check("TurnSteerParams", &steer("t", "u", "m", "hi"));
     check("TurnInterruptParams", &interrupt("t", "u"));
     check("ThreadBackgroundTerminalsCleanParams", &clean_terminals("t"));
     let mcp = McpServer { command: "hub".into(), args: vec![] };
     for access in [Access::ReadOnly, Access::Workspace, Access::Full] {
-        for (native_id, file) in [(None, "ThreadStartParams"), (Some("t".to_owned()), "ThreadResumeParams")] {
+        let origin = Origin { thread_id: "o".into(), native_id: "n".into(), cwd: "/w".into() };
+        for (native_id, forked_from, file) in [
+            (None, None, "ThreadStartParams"),
+            (Some("t".to_owned()), None, "ThreadResumeParams"),
+            (Some("t".to_owned()), Some(origin.clone()), "ThreadResumeParams"),
+            (None, Some(origin), "ThreadForkParams"),
+        ] {
             let t = Thread {
                 id: "x".into(),
                 provider: Provider::Codex,
@@ -55,6 +62,7 @@ fn requests_match_the_schema() {
                 worktree: None,
                 delegate: false,
                 parent_turn: None,
+                forked_from,
                 title: None,
             };
             let (_, p) = open_thread(&t, Some(&mcp));

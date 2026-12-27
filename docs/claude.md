@@ -64,7 +64,7 @@ One process per thread, exchanging one JSON object per line:
 ```
 claude -p --input-format stream-json --output-format stream-json --verbose
        --include-partial-messages --replay-user-messages --permission-prompt-tool stdio
-       --session-id <uuid> | --resume <uuid>
+       --session-id <uuid> | --resume <uuid> | --session-id <uuid> --resume <other> --fork-session
 ```
 
 | Need | How | Result |
@@ -74,6 +74,9 @@ claude -p --input-format stream-json --output-format stream-json --verbose
 | Item IDs | Message ID and block, tool use ID | The same live and saved |
 | Stop | `control_request` / `interrupt` | Command gone in 0.02 s; the process takes the next prompt |
 | Resume | `--resume` | Remembered; answered in 1.1 s |
+| Prompt while a turn runs | Another user message | Echoed when Claude takes it up, after the running tool. If the turn ends first, it starts the next turn by itself |
+| Copy a conversation | `--resume <uuid> --fork-session --session-id <new uuid>` | Works while the first runs, and from another folder |
+| Plan usage | `control_request` / `get_usage`, not documented | Answered in about 3 s, without a prompt |
 | Memory | | 42 MB at start, 48 MB after 3 short turns |
 
 ## Differences from Codex

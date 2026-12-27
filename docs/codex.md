@@ -19,10 +19,13 @@ If a later version drops it, Stop falls back to ending the process.
 | New thread | `thread/start` | Response with the thread ID |
 | Existing thread | `thread/resume` | Response |
 | Prompt | `turn/start` with `clientUserMessageId` | `turn/started` |
+| Prompt while a turn runs | `turn/steer` with the turn's ID | The `userMessage` item with our ID |
+| Copy a thread | `thread/fork` | Response with the new thread ID |
 | Stop | `turn/interrupt` | `turn/completed` |
 | Stop its commands | `thread/backgroundTerminals/clean` | Response |
 | Recovery | `thread/read` with `includeTurns` | Response |
 | List sessions to import | `thread/list` | Response, 100 at a time |
+| Plan usage | `account/rateLimits/read` | Response |
 | Import one | `thread/read` without turns, then `thread/turns/list` | Response, 20 turns at a time |
 
 While a turn runs, we handle:

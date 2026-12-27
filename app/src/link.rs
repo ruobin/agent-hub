@@ -20,6 +20,8 @@ pub enum Key {
     New(String),
     /// The prompt written for this thread.
     Send(String),
+    /// A copy of this thread.
+    Fork(String),
     /// The prompt of this turn, once more.
     Again(String),
     /// This thread.

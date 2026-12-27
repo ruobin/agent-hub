@@ -9,9 +9,9 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout};
 
 const TIMEOUT: Duration = Duration::from_secs(25);
-/// Each look starts a program for some seconds, so an answer serves everyone for a while.
-const KEEP: Duration = Duration::from_secs(150);
-const KEEP_FAILURE: Duration = Duration::from_secs(600);
+/// Each look starts a program for some seconds, so an answer serves everyone for a while. The window asks
+/// every minute, so this must be shorter.
+const KEEP: Duration = Duration::from_secs(45);
 /// Even if the user asks.
 const KEEP_FRESH: Duration = Duration::from_secs(20);
 
@@ -21,7 +21,6 @@ const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Antigra
 /// What was found last. `None` for a program that is not installed.
 pub(crate) struct Known {
     usage: Option<Usage>,
-    failed: bool,
     at: Instant,
 }
 
@@ -40,21 +39,14 @@ impl Hub {
     }
 
     async fn look(&self, provider: Provider, known: &mut Option<Known>, fresh: bool) {
-        if let Some(known) = known {
-            let keep = match (fresh, known.failed) {
-                (true, _) => KEEP_FRESH,
-                (_, true) => KEEP_FAILURE,
-                _ => KEEP,
-            };
-            if known.at.elapsed() < keep {
-                return;
-            }
+        let keep = if fresh { KEEP_FRESH } else { KEEP };
+        if known.as_ref().is_some_and(|k| k.at.elapsed() < keep) {
+            return;
         }
         let found = match timeout(TIMEOUT, self.providers.usage(provider)).await {
             Ok(found) => found,
             Err(_) => Err(anyhow::anyhow!("no answer within {} seconds", TIMEOUT.as_secs())),
         };
-        let failed = found.is_err();
         let usage = match found {
             Ok(usage) => Some(usage),
             Err(e) if not_installed(&e) => None,
@@ -67,7 +59,7 @@ impl Hub {
                 Some(Usage { error: Some(format!("{e:#}")), ..old })
             }
         };
-        *known = Some(Known { usage, failed, at: Instant::now() });
+        *known = Some(Known { usage, at: Instant::now() });
     }
 }
 

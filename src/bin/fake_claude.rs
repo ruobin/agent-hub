@@ -67,6 +67,12 @@ impl Fake {
         if mode == "save but do not confirm" {
             return;
         }
+        if mode == "next" {
+            // Too late for the turn that runs, so this one follows it.
+            say(
+                json!({ "type": "result", "subtype": "success", "is_error": false, "terminal_reason": "completed" }),
+            );
+        }
         let mut echo = msg.clone();
         echo["isReplay"] = json!(true);
         say(echo);
@@ -162,10 +168,14 @@ impl Fake {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let after = |name: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone());
-    let session = after("--resume").or_else(|| after("--session-id")).unwrap();
+    let session = after("--session-id").or_else(|| after("--resume")).unwrap();
     let fake = Fake { dir: std::env::var("FAKE_CLAUDE").unwrap().into(), session };
     fake.log("starts", &std::process::id().to_string());
     fake.log("args", &args[1..].join(" "));
+    let has = |name: &str| args.iter().any(|a| a == name);
+    if has("--fork-session") {
+        fake.log("forks", &after("--resume").unwrap());
+    }
     if fake.mode() == "start a server and die" {
         // Like an MCP server, it is in Claude's own process group.
         let mut server = std::process::Command::new("/bin/sleep");
@@ -173,7 +183,7 @@ fn main() {
         fake.log("pids", &format!("{} {}", std::process::id(), child.id()));
         std::process::exit(1);
     }
-    if fake.transcript().exists() != args.iter().any(|a| a == "--resume") {
+    if fake.transcript().exists() != (has("--resume") && !has("--fork-session")) {
         eprintln!("this session ID is in use, or unknown");
         std::process::exit(1);
     }

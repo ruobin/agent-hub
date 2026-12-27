@@ -664,3 +664,85 @@ fn plans_are_asked_for_once_connected_and_on_a_click(cx: &mut TestAppContext) {
     app.send(News::Usage(Err("away".into())));
     assert!(app.shows("plan-claude"), "an error takes nothing away");
 }
+
+#[gpui_kit::test]
+fn a_prompt_joins_the_work_or_waits_for_its_end(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "running", 1)]);
+    app.click("thread-a");
+    app.send(opened("a", vec![turn("t", "running")], vec![], false));
+    app.asked();
+    assert!(!app.shows("queue"), "nothing to queue yet");
+    app.write("this too");
+    app.click("send");
+    let (key, method, params) = app.did();
+    assert_eq!((method, &params["now"], &params["prompt"]), ("turn.send", &json!(true), &json!("this too")));
+    app.answer(&key, Ok(()));
+    assert_eq!(app.written(), "");
+    app.write("and then this");
+    app.click("queue");
+    assert_eq!(app.did().2["now"], false);
+
+    // Added, then too late, so it moves below as a turn of its own.
+    let rows = |app: &mut App| app.desk.read_with(app.cx, |d, _| d.state().rows().len());
+    let before = rows(&mut app);
+    let mut added = item("x", "t", "prompt", "this too");
+    app.event(2, Event::Item { item: added.clone() });
+    assert_eq!(rows(&mut app), before + 1);
+    added.status = ItemStatus::Interrupted;
+    app.event(3, Event::Item { item: added });
+    app.event(4, Event::Turn { turn: turn("t", "completed") });
+    app.event(5, Event::Turn { turn: turn("x", "running") });
+    assert_eq!(rows(&mut app), 3, "two prompts, and that the second runs");
+}
+
+#[gpui_kit::test]
+fn a_copy_opens_once_it_is_made(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.list(vec![summary("a", "running", 1)]);
+    app.click("thread-a");
+    app.send(opened("a", vec![turn("t", "running")], vec![], false));
+    app.asked();
+    app.write("aside");
+    app.click("alongside");
+    app.cx.simulate_keystrokes("down enter");
+    app.draw();
+    let (key, method, first) = app.did();
+    assert_eq!((method, &first["from"], &first["worktree"]), ("thread.fork", &json!("a"), &json!(true)));
+    app.answer(&key, Err("not a git repository"));
+    assert_eq!(app.written(), "aside", "a failure takes nothing away");
+    app.click("alongside");
+    app.cx.simulate_keystrokes("down enter");
+    app.draw();
+    let (key, _, again) = app.did();
+    assert_eq!(first, again, "the same copy, not a second one");
+    app.answer(&key, Ok(()));
+    let id = first["id"].as_str().unwrap().to_owned();
+    assert_eq!(app.asked(), [format!("Open({id:?})")]);
+    assert_eq!(app.written(), "");
+    let mut copy = thread(&id);
+    copy.forked_from = Some(Origin { thread_id: "a".into(), native_id: "n".into(), cwd: "/w".into() });
+    let s = json!({ "seq": 1, "thread": copy, "turns": [], "items": [], "approvals": [], "delegated": [], "more": false });
+    app.send(News::Opened(serde_json::from_value(s).unwrap()));
+    app.click("origin");
+    assert_eq!(app.asked(), ["Open(\"a\")"]);
+}
+
+#[gpui_kit::test]
+fn plans_are_asked_for_every_minute(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.cx.update(|window, _| window.activate_window());
+    app.list(vec![]);
+    app.send(News::Usage(Ok(vec![])));
+    app.asked_all();
+    let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(50);
+    app.desk.update(app.cx, |d, _| d.set_plans_asked(long_ago));
+    app.cx.executor().advance_clock(std::time::Duration::from_secs(10));
+    app.draw();
+    assert!(app.asked_all().is_empty(), "less than a minute ago");
+    let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    app.desk.update(app.cx, |d, _| d.set_plans_asked(long_ago));
+    app.cx.executor().advance_clock(std::time::Duration::from_secs(10));
+    app.draw();
+    assert_eq!(app.asked_all(), ["Usage(false)"]);
+}

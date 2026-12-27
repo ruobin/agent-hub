@@ -54,6 +54,9 @@ text_enum!(TurnStatus {
 });
 text_enum!(ItemKind {
     Message = "message",
+    /// What the user added while the turn ran. In progress until the agent has taken it up, and interrupted
+    /// if it did not. If a turn has the same ID, it became that one.
+    Prompt = "prompt",
     Reasoning = "reasoning",
     Command = "command",
     FileChange = "file_change",
@@ -101,9 +104,21 @@ pub struct Thread {
     /// The turn that delegated this thread's work, if one did.
     #[serde(default)]
     pub parent_turn: Option<String>,
+    /// Set if this began as a copy of another thread's conversation.
+    #[serde(default)]
+    pub forked_from: Option<Origin>,
     /// Without one, the first line of the first prompt serves.
     #[serde(default)]
     pub title: Option<String>,
+}
+
+/// The thread that another one was copied from, as it was then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub thread_id: String,
+    /// The provider's ID of the conversation to copy.
+    pub native_id: String,
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

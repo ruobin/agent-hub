@@ -9,7 +9,7 @@ use crate::providers::Providers;
 use crate::store::{self, Store, Tx};
 use crate::worktree;
 use anyhow::{Result, anyhow, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +31,8 @@ pub enum Request {
     Send {
         turn_id: String,
         prompt: String,
+        /// Bring it into the turn that runs, if there is one, instead of waiting for its end.
+        now: bool,
         reply: Reply<Turn>,
     },
     Answer {
@@ -75,6 +77,10 @@ struct Actor {
     turn: Option<Turn>,
     /// This turn's items, by the agent's ID.
     items: HashMap<String, Item>,
+    /// What the user added to this turn and the agent has not taken up, in order.
+    added: VecDeque<Item>,
+    /// The agent has the first of them.
+    adding: bool,
     /// Shared by all threads.
     outputs: Outputs,
     /// Open approvals, by the agent's key.
@@ -107,6 +113,8 @@ pub async fn run(
         starts: 0,
         turn: None,
         items: HashMap::new(),
+        added: VecDeque::new(),
+        adding: false,
         outputs,
         approvals: HashMap::new(),
         pieces: Vec::new(),
@@ -267,7 +275,12 @@ impl Actor {
 
     async fn on_request(&mut self, request: Request) -> Result<()> {
         match request {
-            Request::Send { turn_id, prompt, reply } => {
+            Request::Send { turn_id, prompt, now: true, reply }
+                if self.turn.is_some() && !self.stop_requested =>
+            {
+                self.add(turn_id, prompt, reply).await
+            }
+            Request::Send { turn_id, prompt, reply, .. } => {
                 crash_point("before save");
                 if !std::path::Path::new(&self.thread.cwd).is_dir() {
                     let mut why = format!("the thread's folder is gone: {}", self.thread.cwd);
@@ -290,11 +303,7 @@ impl Actor {
                 let saved = self
                     .store
                     .write(move |tx| {
-                        // The client picks the ID, so a repeated request finds the first one.
-                        if let Some(old) = store::turn(&tx.db, &turn.id)? {
-                            if old.thread_id != turn.thread_id || old.prompt != turn.prompt {
-                                bail!("turn {} already exists with a different prompt", turn.id);
-                            }
+                        if let Some(old) = sent_before(tx, &turn.id, &turn.thread_id, &turn.prompt)? {
                             return Ok(old);
                         }
                         tx.save_turn(&turn)?;
@@ -422,21 +431,74 @@ impl Actor {
                     tx.save_turn(&turn)?;
                     tx.db.execute("UPDATE turn SET attempts = attempts + 1 WHERE id = ?1", [&turn.id])?;
                 }
-                let sql = "SELECT EXISTS (SELECT 1 FROM turn WHERE thread_id = ?1 AND native_id IS NOT NULL)";
-                let has_history: bool = tx.db.query_row(sql, [&thread_id], |r| r.get(0))?;
+                let has_history = store::has_history(&tx.db, &thread_id)?;
                 Ok(Some((turn, has_history)))
             })
             .await?;
         let Some((turn, has_history)) = next else { return Ok(()) };
         if ready {
             crash_point("starting");
-            self.tell(AgentCommand::StartTurn { message_id: turn.id.clone(), text: turn.prompt.clone() });
+            let mut text = turn.prompt.clone();
+            if let Some(origin) = self.thread.forked_from.as_ref().filter(|_| !has_history) {
+                text = format!("{}\n\n{text}", about_the_copy(origin, &self.thread));
+            }
+            self.tell(AgentCommand::StartTurn { message_id: turn.id.clone(), text });
             self.turn = Some(turn);
         } else if self.agent.is_none() {
             self.starts += 1;
             self.agent = Some(self.providers.spawn(self.thread.clone(), has_history));
         }
         Ok(())
+    }
+
+    /// Saves what the user wants to add to the turn that runs, and passes it on.
+    async fn add(&mut self, id: String, prompt: String, reply: Reply<Turn>) -> Result<()> {
+        let turn = self.turn.clone().expect("checked by the caller");
+        let item = Item {
+            native_id: id.clone(),
+            id,
+            turn_id: turn.id.clone(),
+            kind: ItemKind::Prompt,
+            status: ItemStatus::InProgress,
+            title: String::new(),
+            text: prompt,
+            exit_code: None,
+            output_file: None,
+            parent: None,
+            started_at: Some(now()),
+            ended_at: None,
+        };
+        let new = item.clone();
+        let saved = self
+            .store
+            .write(move |tx| {
+                if let Some(old) = sent_before(tx, &new.id, &turn.thread_id, &new.text)? {
+                    return Ok((old, false));
+                }
+                tx.save_item(&turn.thread_id, &new)?;
+                Ok((turn, true))
+            })
+            .await;
+        if matches!(saved, Ok((_, true))) {
+            self.added.push_back(item);
+        }
+        let _ = reply.send(saved.map(|(turn, _)| turn));
+        self.pass_on();
+        Ok(())
+    }
+
+    /// One at a time, so that it is always clear which one the agent has. A turn must have started first.
+    fn pass_on(&mut self) {
+        let running = self.turn.as_ref().is_some_and(|t| t.status == TurnStatus::Running);
+        if let Some(item) = self.added.front()
+            && running
+            && !self.adding
+            && !self.stop_requested
+        {
+            let (message_id, text) = (item.id.clone(), item.text.clone());
+            self.adding = true;
+            self.tell(AgentCommand::Add { message_id, text });
+        }
     }
 
     /// An agent that will not start would fail every waiting prompt in turn, so end them all.
@@ -483,7 +545,19 @@ impl Actor {
                 turn.native_id = Some(native_id);
                 turn.status = TurnStatus::Running;
                 let turn = turn.clone();
-                self.store.write(move |tx| tx.save_turn(&turn)).await
+                self.store.write(move |tx| tx.save_turn(&turn)).await?;
+                self.pass_on();
+                Ok(())
+            }
+            AgentEvent::Joined { message_id } => {
+                let Some(mut item) = self.added.pop_front_if(|i| i.id == message_id) else { return Ok(()) };
+                item.status = ItemStatus::Completed;
+                item.ended_at = Some(now());
+                let thread_id = self.thread.id.clone();
+                self.store.write(move |tx| tx.save_item(&thread_id, &item)).await?;
+                self.adding = false;
+                self.pass_on();
+                Ok(())
             }
             AgentEvent::ItemStarted(item) | AgentEvent::ItemCompleted(item) => self.save_item(item).await,
             AgentEvent::ApprovalRequested { key, kind, detail, reason } => {
@@ -507,8 +581,8 @@ impl Actor {
                 }
                 None => Ok(()),
             },
-            AgentEvent::TurnEnded { status, error } => {
-                self.end_turn(status, error).await?;
+            AgentEvent::TurnEnded { status, error, next } => {
+                self.agent_ended_turn(status, error, next).await?;
                 self.idle_at = Instant::now() + self.idle();
                 self.next_turn().await
             }
@@ -635,6 +709,8 @@ impl Actor {
     fn clear_turn(&mut self) {
         self.items.clear();
         self.approvals.clear();
+        self.added.clear();
+        self.adding = false;
         self.stop_requested = false;
         for reply in self.stopping.drain(..) {
             let _ = reply.send(Ok(()));
@@ -646,6 +722,60 @@ impl Actor {
             self.finish(turn, status, error).await?;
         }
         self.clear_turn();
+        Ok(())
+    }
+
+    /// What the agent did not take up becomes prompts of their own, unless the user stopped it all.
+    /// It may have gone on with the first of them already, which is then `next`.
+    async fn agent_ended_turn(
+        &mut self,
+        status: TurnStatus,
+        error: Option<String>,
+        next: Option<String>,
+    ) -> Result<()> {
+        let Some(mut turn) = self.release_turn().await? else {
+            self.clear_turn();
+            return Ok(());
+        };
+        let stopped = self.stop_requested;
+        let mut added = std::mem::take(&mut self.added);
+        added.retain(|i| !stopped || next.as_ref() == Some(&i.id));
+        let next = self
+            .store
+            .write(move |tx| {
+                tx.end_turn(&mut turn, status, error)?;
+                let mut current = None;
+                for item in added {
+                    let sent = next.as_ref() == Some(&item.id);
+                    let new = Turn {
+                        id: item.id,
+                        thread_id: turn.thread_id.clone(),
+                        prompt: item.text,
+                        status: if sent { TurnStatus::Starting } else { TurnStatus::Queued },
+                        native_id: None,
+                        error: None,
+                        created_at: now(),
+                        ended_at: None,
+                    };
+                    tx.save_turn(&new)?;
+                    if sent {
+                        let sql = "UPDATE turn SET attempts = 1, stopping = ?2 WHERE id = ?1";
+                        tx.db.execute(sql, (&new.id, stopped))?;
+                        current = Some(new);
+                    }
+                }
+                Ok(current)
+            })
+            .await?;
+        if next.is_some() {
+            // A stop that came in meanwhile is about this one now.
+            self.items.clear();
+            self.approvals.clear();
+            self.adding = false;
+            self.turn = next;
+        } else {
+            self.clear_turn();
+        }
         Ok(())
     }
 
@@ -662,6 +792,39 @@ impl Actor {
             }
         }
     }
+}
+
+/// What a copied agent must know, or it would carry on with the work of the first one.
+fn about_the_copy(origin: &Origin, thread: &Thread) -> String {
+    let place = match &thread.worktree {
+        Some(_) => format!(
+            "You have a folder of your own, {}, made from the last commit. Changes that were not committed are \
+             not in it. Work only there, and not in {}.",
+            thread.cwd, origin.cwd
+        ),
+        None => {
+            "You both work in the same folder, so do not touch what the other one may be changing.".into()
+        }
+    };
+    format!(
+        "[A note from agent-hub: you are a copy of the agent in this conversation. The other one goes on with what \
+         it was doing, so leave that to it and do only what is asked below. {place}]"
+    )
+}
+
+/// The client picks a prompt's ID, so a repeated request finds the first one, also if that was added to a turn.
+fn sent_before(tx: &Tx, id: &str, thread_id: &str, prompt: &str) -> Result<Option<Turn>> {
+    let (turn, text) = match store::turn(&tx.db, id)? {
+        Some(turn) => (turn.clone(), turn.prompt),
+        None => match store::added_to(&tx.db, id)? {
+            Some((turn, text)) => (turn, text),
+            None => return Ok(None),
+        },
+    };
+    if turn.thread_id != thread_id || text != prompt {
+        bail!("turn {id} already exists with a different prompt");
+    }
+    Ok(Some(turn))
 }
 
 /// Saves what an agent's history has of a turn, keeping what only we have.

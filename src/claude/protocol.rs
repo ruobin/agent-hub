@@ -33,6 +33,9 @@ pub fn args(t: &Thread, mcp: Option<&McpServer>, session: &str, resume: bool) ->
     ]
     .map(str::to_owned)
     .into();
+    if let Some(origin) = t.forked_from.as_ref().filter(|_| !resume) {
+        args.extend(["--resume", &origin.native_id, "--fork-session"].map(str::to_owned));
+    }
     if t.access == Access::ReadOnly {
         // "Ask" beats the "allow" rules in the user's own settings.
         let ask = ["Bash", "Edit", "Write", "NotebookEdit", "mcp__*"];

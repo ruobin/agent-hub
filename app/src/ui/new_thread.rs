@@ -122,6 +122,7 @@ impl Form {
             worktree: None,
             delegate: self.delegate,
             parent_turn: None,
+            forked_from: None,
             title: None,
         };
         self.starting = true;

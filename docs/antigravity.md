@@ -58,12 +58,16 @@ that no longer exists.
   again.
 - It asks before each MCP call. We answer for our own three tools.
 - A turn ends only when its background commands have.
+- **A second `session/prompt` during a turn** joins the work. The first request is answered at once with `end_turn`,
+  and the second one when all is done.
+- `session/fork` copies a session that is at work, also from another process and into another folder.
+- `agy usage --json` tells how much of the plan is used, in about 5 seconds.
 - One process takes about 245 MB. Opening a thread again took about 5 seconds, answer included.
 
 ## Checked
 
 `experiments/live_antigravity.py` (16 of 16) and `live_step2.py antigravity` (11 of 11). The findings come from
-`a1_handshake.py` to `a6_long_call.py`.
+`a1_handshake.py` to `a6_long_call.py`, `g1_send_now.py` and `g2_fork.py`.
 
 Not tested: long threads, reaching a plan's limit, hooks, and other ACP agents. The code in
 `src/acp` is general except for the program's flags and how it reports commands and MCP tools.

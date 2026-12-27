@@ -69,6 +69,8 @@ pub struct Desk {
     /// The turn's ID and prompt that a thread's next turn has, until the daemon is known to have it.
     /// Sending the same prompt again then cannot run it twice.
     sending: HashMap<String, (String, String)>,
+    /// Copies that were asked for, by the thread that is copied.
+    forking: HashMap<String, prompt::Copy>,
     /// The same for turns to repeat: the ID of the new one. Kept, since its news may come late.
     again: HashMap<String, String>,
     /// The approvals on show. Their buttons rest for a moment when these change, so that a click
@@ -230,7 +232,7 @@ impl Desk {
         });
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true));
         let entered = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-            InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+            InputEvent::PressEnter { shift: false, .. } => this.send(true, window, cx),
             InputEvent::Change => cx.notify(),
             _ => {}
         });
@@ -261,6 +263,7 @@ impl Desk {
             focus_input: false,
             drafts: HashMap::new(),
             sending: HashMap::new(),
+            forking: HashMap::new(),
             again: HashMap::new(),
             on_show: Default::default(),
             settled: true,
@@ -333,13 +336,14 @@ impl Desk {
             }
             (Key::New(id), Ok(())) => {
                 if self.created(id, window, cx) {
-                    self.send(window, cx);
+                    self.send(true, window, cx);
                 }
             }
             (Key::Send(thread), Ok(())) => {
                 self.sent(&thread, window, cx);
                 self.introduce_notices(cx);
             }
+            (Key::Fork(thread), Ok(())) => self.forked(&thread, window, cx),
             // The change itself comes with the news.
             (Key::Again(_) | Key::Stop(_) | Key::Answer(_), Ok(())) => {}
         }
@@ -637,6 +641,22 @@ impl Desk {
                         .on_click(cx.listener(|this, _, _, cx| this.older(cx))),
                 )
                 .into_any_element(),
+            Some(Row::Origin(id)) => {
+                let title = self.state.threads.get(&id).map(|t| t.title.clone()).filter(|t| !t.is_empty());
+                let title = title.unwrap_or_else(|| "another thread".into());
+                h_flex()
+                    .justify_center()
+                    .child(
+                        Button::new("origin")
+                            .ghost()
+                            .small()
+                            .label(format!("Continues from a copy of “{}”", plain(&title)))
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            }
             Some(Row::Prompt(id)) => self.prompt(&id, ix, cx),
             Some(Row::Item(id)) => self.item(&id, ix, cx),
             Some(Row::Child(id)) => self.child(&id, cx),
@@ -654,12 +674,32 @@ impl Desk {
         let Some(turn) = self.state.open.as_ref().and_then(|c| c.turn(id)) else {
             return div().into_any_element();
         };
-        let long = turn.prompt.len() > MAX_PROMPT;
+        let (prompt, faded) = (turn.prompt.clone(), turn.status == TurnStatus::Queued);
+        self.bubble(id, &prompt, faded, ix, cx).into_any_element()
+    }
+
+    /// What the user added while the agent worked.
+    fn added(&self, item: &Item, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let note = match item.status {
+            ItemStatus::InProgress => Some("The agent gets this at its next step"),
+            ItemStatus::Completed => None,
+            _ => Some("The agent may not have seen this"),
+        };
+        v_flex()
+            .gap_1()
+            .child(self.bubble(&item.id, &item.text, note.is_some(), ix, cx))
+            .children(note.map(|n| h_flex().justify_end().child(quiet(n, cx).text_size(px(12.)))))
+            .into_any_element()
+    }
+
+    /// The user's words, on the right.
+    fn bubble(&self, id: &str, prompt: &str, faded: bool, ix: usize, cx: &mut Context<Self>) -> Div {
+        let long = prompt.len() > MAX_PROMPT;
         let whole = !long || self.unfolded.contains(id);
         let text = if whole {
-            turn.prompt.trim().to_owned()
+            prompt.trim().to_owned()
         } else {
-            turn.prompt[..turn.prompt.floor_char_boundary(MAX_PROMPT)].to_owned() + "…"
+            prompt[..prompt.floor_char_boundary(MAX_PROMPT)].to_owned() + "…"
         };
         let key = id.to_owned();
         let toggle = Button::new(SharedString::from(format!("prompt-{id}")))
@@ -667,28 +707,28 @@ impl Desk {
             .xsmall()
             .label(if whole { "Show less" } else { "Show all" })
             .on_click(cx.listener(move |this, _, _, cx| this.unfold(&key, ix, cx)));
-        h_flex()
-            .justify_end()
-            .child(
-                v_flex()
-                    .max_w(px(680.))
-                    .min_w_0()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().muted)
-                    .when(turn.status == TurnStatus::Queued, |d| d.opacity(0.7))
-                    .child(text)
-                    .when(long, |d| d.child(h_flex().child(toggle))),
-            )
-            .into_any_element()
+        h_flex().justify_end().child(
+            v_flex()
+                .max_w(px(680.))
+                .min_w_0()
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .when(faded, |d| d.opacity(0.7))
+                .child(text)
+                .when(long, |d| d.child(h_flex().child(toggle))),
+        )
     }
 
     fn item(&mut self, id: &str, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(open) = &self.state.open else { return div().into_any_element() };
         let Some(item) = open.items.get(id) else { return div().into_any_element() };
+        if item.kind == ItemKind::Prompt {
+            return self.added(&item.clone(), ix, cx);
+        }
         if item.kind == ItemKind::Message {
             let view = self.texts.entry(id.to_owned()).or_insert_with(|| {
                 let text = item.text.clone();

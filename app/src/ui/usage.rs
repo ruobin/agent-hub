@@ -11,10 +11,8 @@ use std::time::{Duration, Instant};
 const MUCH: f64 = 75.;
 const NEARLY_ALL: f64 = 90.;
 
-const TICK: Duration = Duration::from_secs(30);
-/// How long the numbers are good for, while an agent works and while none does.
-const WORKING: Duration = Duration::from_secs(180);
-const RESTING: Duration = Duration::from_secs(600);
+const TICK: Duration = Duration::from_secs(10);
+const LOOK_EVERY: Duration = Duration::from_secs(60);
 
 pub struct Plans {
     all: Vec<Usage>,
@@ -162,17 +160,21 @@ fn details(u: &Usage, cx: &App) -> Div {
 }
 
 impl Desk {
+    /// For tests, whose clock does not move this one.
+    #[doc(hidden)]
+    pub fn set_plans_asked(&mut self, at: Instant) {
+        self.plans.asked = Some(at);
+    }
+
     /// Asks for new numbers if those that are here are old.
     pub(super) fn look_at_plans(&mut self, window: &Window) {
         if !window.is_window_active() && self.plans.asked.is_some() {
             return;
         }
-        let working = self.state.threads.values().any(|t| t.status.is_some_and(|s| !s.is_over()));
-        let good_for = if working { WORKING } else { RESTING };
         // One that has started again since.
         let over = |l: &Limit| l.resets_at.is_some_and(|at| at <= now());
         let over = self.plans.all.iter().any(|u| u.error.is_none() && u.limits.iter().any(over));
-        if over || self.plans.asked.is_none_or(|at| at.elapsed() >= good_for) {
+        if over || self.plans.asked.is_none_or(|at| at.elapsed() >= LOOK_EVERY) {
             self.ask_plans(false);
         }
     }

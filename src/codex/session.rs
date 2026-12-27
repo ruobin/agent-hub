@@ -18,6 +18,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 enum Pending {
     StartTurn,
+    Add,
     Interrupt,
     Clean,
 }
@@ -29,6 +30,8 @@ struct ActiveTurn {
     stop_by: Option<Instant>,
     /// How the turn ended, held back until its commands are stopped too.
     ended: Option<(TurnStatus, Option<String>)>,
+    /// A prompt that we sent during the turn, until Codex takes it up.
+    added: Option<String>,
 }
 
 struct Session {
@@ -233,6 +236,16 @@ impl Session {
                 self.pending.insert(id, Pending::StartTurn);
                 self.turn = Some(ActiveTurn::default());
             }
+            AgentCommand::Add { message_id, text } => {
+                if let Some(turn) = &mut self.turn
+                    && let (Some(id), None) = (&turn.native_id, turn.stop_by)
+                {
+                    let params = protocol::steer(&self.native_id, id, &message_id, &text);
+                    turn.added = Some(message_id);
+                    let id = self.link.request("turn/steer", params).await?;
+                    self.pending.insert(id, Pending::Add);
+                }
+            }
             AgentCommand::Interrupt => {
                 let Some(turn) = &mut self.turn else { return Ok(()) };
                 if turn.stop_by.is_none() {
@@ -274,7 +287,7 @@ impl Session {
     async fn end_turn(&mut self, status: TurnStatus, error: Option<String>) {
         self.turn = None;
         self.questions.clear();
-        self.emit(AgentEvent::TurnEnded { status, error }).await;
+        self.emit(AgentEvent::TurnEnded { status, error, next: None }).await;
     }
 
     async fn on_message(&mut self, msg: Value) -> Result<()> {
@@ -299,6 +312,11 @@ impl Session {
                 Some(id) => self.turn_named(id).await,
                 None => bail!("Codex did not name the turn"),
             },
+            // It is only taken up once Codex shows it in the turn. If the turn has just ended, it never is.
+            (Pending::Add, e) => {
+                tracing::debug!("turn/steer: {}", e.unwrap_or("accepted"));
+                Ok(())
+            }
             // The turn may have just ended. If not, the stop deadline takes over.
             (Pending::Interrupt, Some(e)) => {
                 tracing::debug!("turn/interrupt: {e}");
@@ -371,6 +389,15 @@ impl Session {
                 if let Some(mut item) = protocol::item(&p["item"]) {
                     item.status = ItemStatus::InProgress;
                     self.emit(AgentEvent::ItemStarted(item)).await;
+                }
+            }
+            "item/completed" if p["item"]["type"] == "userMessage" => {
+                let added = self
+                    .turn
+                    .as_mut()
+                    .and_then(|t| t.added.take_if(|id| p["item"]["clientId"] == id.as_str()));
+                if let Some(message_id) = added {
+                    self.emit(AgentEvent::Joined { message_id }).await;
                 }
             }
             "item/completed" => {

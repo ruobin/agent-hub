@@ -74,6 +74,8 @@ impl Family<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Row {
     Older,
+    /// The thread that this one was copied from.
+    Origin(String),
     Prompt(String),
     Item(String),
     /// A thread that got work from this one.
@@ -177,10 +179,15 @@ impl State {
         let mut rows = Vec::new();
         if open.more {
             rows.push(Row::Older);
+        } else if let Some(origin) = &open.thread.forked_from {
+            rows.push(Row::Origin(origin.thread_id.clone()));
         }
         for turn in &open.turns {
             rows.push(Row::Prompt(turn.id.clone()));
             let items = open.order.get(&turn.id).into_iter().flatten();
+            // What came too late for its turn is a turn itself, below.
+            let items =
+                items.filter(|id| open.items[*id].kind != ItemKind::Prompt || open.turn(id).is_none());
             rows.extend(items.filter(|id| shows(&open.items[*id])).cloned().map(Row::Item));
             let mine = children.iter().filter(|c| c.thread.parent_turn.as_ref() == Some(&turn.id));
             rows.extend(mine.map(|c| Row::Child(c.thread.id.clone())));

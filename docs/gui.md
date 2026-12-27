@@ -15,6 +15,8 @@ A native Mac window for the daemon, in Rust with GPUI Kit. The command line stay
 - **Approvals,** all in one place, and also above the prompt box of the thread they belong to. A parent thread
   shows its children's too. There is no "allow all" button.
 - **New thread,** with agent, model, folder, access, worktree and delegation. Full access carries a warning.
+- **While an agent works,** the prompt box offers three ways: **Send now** (also Return) brings the prompt into the
+  running work, **Queue** sends it afterwards, and **Run alongside** gives it to a copy. See below.
 - **Turns with an unknown end** say so, and offer to send the prompt again. The app never does that by itself.
 - **Plan usage,** at the bottom left: for each installed agent, how much of the 5-hour and the weekly limit is used.
   Blue, orange from 75%, red from 90%. Point at one for all its limits and when they reset, click to check again.
@@ -49,6 +51,34 @@ Codex and Antigravity tell only that a subagent started. Imported subagents have
 
 A dialog moves the focus to its first button a moment after it opens, so set the focus after `open_dialog`.
 
+## While an agent works
+
+**Send now** is `turn.send` with `now`, or `hub send --now`. The prompt is saved as an item of the running turn, with
+the kind `prompt`, and then given to the agent.
+
+| | How | When the agent sees it |
+|---|---|---|
+| Claude | A prompt on its stdin | After the running command. If it is already writing its last answer, as the next turn |
+| Codex | `turn/steer` | At once. If the turn has just ended, Codex refuses, and it becomes the next turn |
+| Antigravity | A second `session/prompt` | At once. It answers the first request early and works on under the second |
+
+- **An item in progress** has not been taken up. **Completed** means that the agent has it. **Interrupted** means that
+  it did not take it in this turn. If a turn has the same ID, it became that one.
+- **One at a time.** Further prompts wait here until the agent has taken the one before.
+- **A stop drops it,** like queued prompts. After a crash it is not sent again, because the agent may have seen it. The
+  window then says so.
+
+**Run alongside** is `thread.fork`, or `hub fork`. It copies the conversation as it is at that moment, with Claude's
+`--fork-session`, Codex's `thread/fork` or Antigravity's `session/fork`. The first agent does not notice.
+
+- **The copy is a thread of its own,** with the same agent, model and access. `forked_from` names where it came from.
+- **It gets a new worktree,** made from the last commit, or works in the same folder. Uncommitted changes are not in a
+  worktree.
+- **Its first prompt starts with a note,** so that it leaves the first one's work alone. The window does not show it.
+- **Both use your plan.**
+
+`experiments/g1_send_now.py` and `g2_fork.py` show what the three agents do.
+
 ## Plan usage
 
 `usage.get`, or `hub usage`. We ask each agent's own program, which needs no prompt. We never read a login.
@@ -60,8 +90,8 @@ A dialog moves the focus to its first button a moment after it opens, so set the
 | Antigravity | `agy usage --json` | 5 hours and week for Gemini. Other models have limits apart, shown when you point at it |
 
 - The biggest plan comes first and a free one last. Antigravity does not name its plan, so it counts as a usual paid one.
-- A look takes 3 to 8 seconds. The daemon keeps an answer for 2.5 minutes, and a failure for 10.
-- The window asks every 3 minutes while an agent works, and every 10 otherwise, but only while it is in front.
+- A look takes 3 to 8 seconds. The daemon keeps an answer for 45 seconds.
+- The window asks every minute, but only while it is in front.
 - After a failure the last numbers stay, paler. The reason shows when you point at them.
 - `get_usage` is not documented by Anthropic, so an update may break it.
 
@@ -107,6 +137,7 @@ Added for the app, and usable by any client:
 | `thread.watch` | As before: a thread's latest turns, then every change. `more` says whether there are older turns |
 | `thread.history` | The turns before a given one |
 | `thread.graph` | The map: every thread and subagent in the tree that a thread is part of |
+| `thread.fork` | Copies a thread and sends the copy a prompt. The same IDs again change nothing |
 | `usage.get` | How much of each plan's limits is used. `fresh` looks again unless the answer is under 20 seconds old |
 | `session.list` | A provider's own sessions, the last used first: 200 at most, and how many more there are |
 | `session.import` | Makes a thread of one, or adds the turns it does not have |

@@ -25,6 +25,8 @@ struct Turn {
     /// Set once a stop is asked for.
     stop_by: Option<Instant>,
     texts: Texts,
+    /// A prompt that we sent during the turn, and its request.
+    added: Option<(String, u64)>,
 }
 
 struct Session {
@@ -115,7 +117,11 @@ async fn start(
     let id = match session {
         Some(id) => id,
         None => {
-            let r = c.must("session/new", protocol::open(&thread.cwd, None, mcp)).await?;
+            let (method, from) = match &thread.forked_from {
+                Some(origin) => ("session/fork", Some(origin.native_id.as_str())),
+                None => ("session/new", None),
+            };
+            let r = c.must(method, protocol::open(&thread.cwd, from, mcp)).await?;
             r["sessionId"].as_str().ok_or_else(|| anyhow!("Antigravity gave the session no ID"))?.to_owned()
         }
     };
@@ -189,7 +195,16 @@ impl Session {
                     started: false,
                     stop_by: None,
                     texts: Texts::default(),
+                    added: None,
                 });
+            }
+            AgentCommand::Add { message_id, text } => {
+                if let Some(turn) = &mut self.turn
+                    && turn.stop_by.is_none()
+                {
+                    let params = protocol::prompt(&self.id, &message_id, &text);
+                    turn.added = Some((message_id, self.connection.send("session/prompt", params).await?));
+                }
             }
             AgentCommand::Interrupt => {
                 let Some(turn) = &mut self.turn else { return Ok(()) };
@@ -231,6 +246,21 @@ impl Session {
             (Some("session/update"), None) if ours && self.turn.is_some() => {
                 self.on_update(&msg["params"]["update"]).await;
             }
+            // The agent then answers the first request at once, and does the rest of the work under the second.
+            (None, Some(id)) if self.turn.as_ref().is_some_and(|t| t.added.is_some() && *id == t.request) => {
+                self.started().await;
+                let turn = self.turn.as_mut().expect("checked above");
+                if let Some((message_id, request)) = turn.added.take() {
+                    turn.request = request;
+                    self.emit(AgentEvent::Joined { message_id }).await;
+                }
+            }
+            // It did not take it, so the turn goes on without it.
+            (None, Some(id))
+                if self.turn.as_ref().and_then(|t| t.added.as_ref()).is_some_and(|a| *id == a.1) =>
+            {
+                self.turn.as_mut().expect("checked above").added = None;
+            }
             (None, Some(id)) if self.turn.as_ref().is_some_and(|t| *id == t.request) => {
                 let (status, error) = protocol::turn_result(msg);
                 if status != TurnStatus::Failed {
@@ -239,7 +269,7 @@ impl Session {
                 self.end_text().await;
                 self.turn = None;
                 self.questions.clear();
-                self.emit(AgentEvent::TurnEnded { status, error }).await;
+                self.emit(AgentEvent::TurnEnded { status, error, next: None }).await;
             }
             _ => {}
         }

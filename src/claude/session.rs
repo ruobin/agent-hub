@@ -48,6 +48,19 @@ struct Turn {
     tools: HashMap<String, AgentItem>,
 }
 
+impl Turn {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            started: false,
+            stop_by: None,
+            message: String::new(),
+            streaming: None,
+            tools: HashMap::new(),
+        }
+    }
+}
+
 struct Session {
     id: String,
     stop_timeout: Duration,
@@ -57,6 +70,8 @@ struct Session {
     events: mpsc::Sender<AgentEvent>,
     ready: bool,
     turn: Option<Turn>,
+    /// A prompt that we sent during the turn, until Claude takes it up.
+    added: Option<String>,
     /// Requests from Claude waiting for the user, by their ID.
     questions: HashMap<String, Value>,
     look: Schedule,
@@ -99,6 +114,12 @@ async fn start(
     if has_history && !resume {
         bail!("Claude no longer has this thread's history, so start a new thread");
     }
+    if let Some(origin) = thread.forked_from.clone().filter(|_| !resume) {
+        let dir = config.config_dir.clone();
+        if !tokio::task::spawn_blocking(move || history::exists(&dir, &origin.native_id)).await?? {
+            bail!("Claude no longer has the conversation to copy");
+        }
+    }
     // Claude refuses an ID that it has seen, even if it saved no prompt under it.
     let id = thread.native_id.clone().filter(|_| resume).unwrap_or_else(new_id);
     let mut command = Command::new(&config.program);
@@ -134,6 +155,7 @@ async fn run(
         events: events.clone(),
         ready: false,
         turn: None,
+        added: None,
         questions: HashMap::new(),
         look: Schedule::new(),
     };
@@ -204,14 +226,13 @@ impl Session {
         match command {
             AgentCommand::StartTurn { message_id, text } => {
                 self.write(protocol::prompt(&self.id, &message_id, &text)).await?;
-                self.turn = Some(Turn {
-                    id: message_id,
-                    started: false,
-                    stop_by: None,
-                    message: String::new(),
-                    streaming: None,
-                    tools: HashMap::new(),
-                });
+                self.turn = Some(Turn::new(message_id));
+            }
+            AgentCommand::Add { message_id, text } => {
+                if self.turn.as_ref().is_some_and(|t| t.stop_by.is_none()) {
+                    self.write(protocol::prompt(&self.id, &message_id, &text)).await?;
+                    self.added = Some(message_id);
+                }
             }
             AgentCommand::Interrupt => {
                 let Some(turn) = &mut self.turn else { return Ok(()) };
@@ -233,9 +254,11 @@ impl Session {
     }
 
     async fn end_turn(&mut self, status: TurnStatus, error: Option<String>) {
-        self.turn = None;
+        // What Claude did not get to during the turn, it takes as the next prompt. A stop drops it.
+        let next = self.added.take().filter(|_| self.turn.as_ref().is_some_and(|t| t.stop_by.is_none()));
+        self.turn = next.clone().map(Turn::new);
         self.questions.clear();
-        self.emit(AgentEvent::TurnEnded { status, error }).await;
+        self.emit(AgentEvent::TurnEnded { status, error, next }).await;
     }
 
     async fn on_message(&mut self, msg: &Value) -> Result<()> {
@@ -259,6 +282,12 @@ impl Session {
                 }
             }
             Some("user") if msg["isReplay"] == true => {
+                if self.turn.as_ref().is_some_and(|t| t.started)
+                    && let Some(message_id) = self.added.take_if(|id| msg["uuid"] == id.as_str())
+                {
+                    self.emit(AgentEvent::Joined { message_id }).await;
+                    return Ok(());
+                }
                 if let Some(turn) = &mut self.turn
                     && msg["uuid"] == turn.id.as_str()
                 {
@@ -294,6 +323,7 @@ impl Session {
             // A prompt that was still waiting is dropped, and then no result follows.
             Some(INTERRUPT) => {
                 let mut cancelled = r["response"]["cancelled"].as_array().into_iter().flatten();
+                // Nothing follows for what was added either, but the turn itself still ends with a result.
                 if self.turn.as_ref().is_some_and(|t| cancelled.any(|id| *id == t.id.as_str())) {
                     self.end_turn(TurnStatus::Interrupted, None).await;
                 }

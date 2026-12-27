@@ -75,6 +75,7 @@ async fn visit(config: &AcpConfig, store: &Store, cwd: &str) -> Result<Connectio
         worktree: None,
         delegate: false,
         parent_turn: None,
+        forked_from: None,
         title: None,
     };
     Connection::open(config, store, &thread).await

@@ -4,13 +4,49 @@ use super::*;
 use crate::state::origin;
 use crate::text::rest;
 use gpui_kit::component::input::Textarea;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use new_thread::FormEvent;
 use serde_json::json;
 
+/// Asked for again with the same IDs, the daemon makes it only once.
+pub struct Copy {
+    id: String,
+    turn_id: String,
+    prompt: String,
+    worktree: bool,
+}
+
 impl Desk {
-    /// Sends what is in the box.
-    pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Gives what is in the box to a copy of the agent, which works alongside it.
+    fn fork(&mut self, worktree: bool, cx: &mut Context<Self>) {
+        let Some(thread) = self.selected.clone() else { return };
+        let prompt = self.input.read(cx).value().trim().to_owned();
+        let key = Key::Fork(thread.clone());
+        if prompt.is_empty() || self.state.offline.is_some() || self.busy.contains(&key) {
+            return;
+        }
+        let same = |c: &Copy| c.prompt == prompt && c.worktree == worktree;
+        if !self.forking.get(&thread).is_some_and(same) {
+            let copy = Copy { id: new_id(), turn_id: new_id(), prompt, worktree };
+            self.forking.insert(thread.clone(), copy);
+        }
+        let c = &self.forking[&thread];
+        let params = json!({ "from": thread, "id": c.id, "turn_id": c.turn_id, "prompt": c.prompt,
+            "worktree": c.worktree });
+        self.ask(key, "thread.fork", params, cx);
+    }
+
+    pub(super) fn forked(&mut self, thread: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(copy) = self.forking.remove(thread) else { return };
+        self.take_out(thread, &copy.prompt, window, cx);
+        if self.selected.as_deref() == Some(thread) {
+            self.select(copy.id, window, cx);
+        }
+    }
+
+    /// Sends what is in the box. If the agent works, `now` brings it into that work instead of after it.
+    pub(super) fn send(&mut self, now: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.selected.clone() else { return };
         let prompt = self.input.read(cx).value().trim().to_owned();
         let key = Key::Send(thread.clone());
@@ -23,7 +59,7 @@ impl Desk {
             _ => new_id(),
         };
         self.sending.insert(thread.clone(), (turn_id.clone(), prompt.clone()));
-        let params = json!({ "thread_id": thread, "turn_id": turn_id, "prompt": prompt });
+        let params = json!({ "thread_id": thread, "turn_id": turn_id, "prompt": prompt, "now": now });
         self.ask(key, "turn.send", params, cx);
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         self.focus_prompt(window, cx);
@@ -39,11 +75,15 @@ impl Desk {
     pub(super) fn sent(&mut self, thread: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, prompt)) = self.sending.remove(thread) else { return };
         self.problems.remove(&Key::Send(thread.to_owned()));
+        self.take_out(thread, &prompt, window, cx);
+    }
+
+    fn take_out(&mut self, thread: &str, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.as_deref() == Some(thread) {
-            let left = rest(&self.input.read(cx).value(), &prompt);
+            let left = rest(&self.input.read(cx).value(), prompt);
             self.input.update(cx, |input, cx| input.set_value(left, window, cx));
         } else if let Some(draft) = self.drafts.get_mut(thread) {
-            *draft = rest(draft, &prompt);
+            *draft = rest(draft, prompt);
         }
     }
 
@@ -52,7 +92,7 @@ impl Desk {
         if let Some(open) = &self.state.open {
             let id = open.thread.id.clone();
             if let Some((turn, _)) = self.sending.get(&id)
-                && open.turn(turn).is_some()
+                && (open.turn(turn).is_some() || open.items.contains_key(turn))
                 && !self.busy.contains(&Key::Send(id.clone()))
             {
                 self.sent(&id, window, cx);
@@ -188,14 +228,15 @@ impl Desk {
         let off = self.state.offline.is_some();
         let empty = self.input.read(cx).value().trim().is_empty();
         let hint = if working {
-            "Add a prompt for when this one ends".to_owned()
+            format!("Tell {} something while it works", agent(open.thread.provider))
         } else {
             format!("Write to {}", agent(open.thread.provider))
         };
         let bad = colors(cx).bad;
         // Also of a turn that was to run again.
         let last = open.turns.last().map(|t| Key::Again(t.id.clone()));
-        let problems = [Some(&send), Some(&stop), last.as_ref()].into_iter().flatten();
+        let fork = Key::Fork(id.clone());
+        let problems = [Some(&send), Some(&stop), Some(&fork), last.as_ref()].into_iter().flatten();
         let problems = problems.filter_map(|key| self.problems.get(key));
         v_flex()
             .gap_2()
@@ -229,12 +270,37 @@ impl Desk {
                             },
                         )))
                     })
+                    .when(working && !empty, |d| {
+                        let copying = self.busy.contains(&fork);
+                        let desk = cx.entity().downgrade();
+                        let alongside = second("alongside", cx)
+                            .label(if copying { "Copying" } else { "Run alongside" })
+                            .disabled(off || copying)
+                            .tooltip("Give this to a copy of the agent, which works at the same time")
+                            .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomRight, move |menu, _, _| {
+                                let place = |label: &'static str, worktree: bool| {
+                                    let desk = desk.clone();
+                                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                        let _ = desk.update(cx, |desk, cx| desk.fork(worktree, cx));
+                                    })
+                                };
+                                menu.item(place("In a new worktree, from the last commit", true))
+                                    .item(place("In the same folder", false))
+                            });
+                        let button =
+                            second("queue", cx).label("Queue").disabled(off || self.busy.contains(&send));
+                        d.child(alongside).child(
+                            button
+                                .tooltip("Send it when this work is done")
+                                .on_click(cx.listener(|this, _, window, cx| this.send(false, window, cx))),
+                        )
+                    })
                     .child(
                         Button::new("send")
                             .primary()
-                            .label(if working { "Queue" } else { "Send" })
+                            .label(if working { "Send now" } else { "Send" })
                             .disabled(off || empty || self.busy.contains(&send))
-                            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.send(true, window, cx))),
                     ),
             )
             .into_any_element()

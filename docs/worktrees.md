@@ -18,7 +18,7 @@ The last commit of the folder you started from. It lives in `~/.agent-hub/worktr
 start in a subfolder, the thread does too.
 
 **It does not contain uncommitted changes, or files that git ignores,** such as `.env`, `node_modules` and
-`.claude/settings.local.json`. `hub new` says how many uncommitted changes it left out. Submodules stay empty.
+`.claude/settings.local.json`. `hub new` says how many uncommitted changes it left out. The same goes for the worktree of a copy (`hub fork`). Submodules stay empty.
 
 The repository's hooks do not run while the worktree is made.
 

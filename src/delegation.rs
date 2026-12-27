@@ -138,6 +138,7 @@ impl Hub {
             worktree: None,
             delegate: false,
             parent_turn: Some(turn),
+            forked_from: None,
             title: Some(title(&task.task)),
         };
         let mut prompt = format!(
@@ -164,7 +165,7 @@ impl Hub {
                 Ok(())
             })
             .await?;
-        self.send(&thread.id, new_id(), prompt).await?;
+        self.send(&thread.id, new_id(), prompt, false).await?;
         let mut reply = json!({ "thread_id": thread.id, "access": access, "note": note });
         if let Some(w) = &thread.worktree {
             reply["branch"] = json!(w.branch);
@@ -240,6 +241,7 @@ impl Hub {
             .filter(|i| i.kind != ItemKind::Reasoning)
             .map(|i| match i.kind {
                 ItemKind::Message => i.text.clone(),
+                ItemKind::Prompt => format!("[the user added] {}", i.text),
                 kind => format!("[{} {}] {}", kind.as_str(), i.status.as_str(), i.title),
             })
             .collect();

@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Each entry takes the database one version further. Never change one that has shipped.
-const MIGRATIONS: [&str; 10] = [
+const MIGRATIONS: [&str; 11] = [
     "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
@@ -85,6 +85,8 @@ ALTER TABLE item ADD COLUMN parent TEXT;
 ALTER TABLE item ADD COLUMN started_at INTEGER;
 ALTER TABLE item ADD COLUMN ended_at INTEGER;
 ",
+    // What it was copied from, as JSON.
+    "ALTER TABLE thread ADD COLUMN forked_from TEXT;",
 ];
 
 /// Streamed text is shown at once, but may wait this long to be saved.
@@ -277,9 +279,11 @@ impl Tx<'_> {
 
     pub fn add_thread(&mut self, t: &Thread) -> Result<()> {
         let worktree = t.worktree.as_ref().map(serde_json::to_string).transpose()?;
+        let forked_from = t.forked_from.as_ref().map(serde_json::to_string).transpose()?;
         self.db.execute(
-            "INSERT INTO thread (id, cwd, model, effort, access, provider, worktree, delegate, parent_turn, title)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO thread (id, cwd, model, effort, access, provider, worktree, delegate, parent_turn, title,
+                                 forked_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 t.id,
                 t.cwd,
@@ -290,7 +294,8 @@ impl Tx<'_> {
                 worktree,
                 t.delegate,
                 t.parent_turn,
-                t.title
+                t.title,
+                forked_from
             ],
         )?;
         self.changed.insert(t.id.clone());
@@ -396,9 +401,16 @@ impl Tx<'_> {
     }
 }
 
-const THREAD: &str = "SELECT id, cwd, model, effort, access, native_id, provider, worktree, delegate, parent_turn, title FROM thread";
+const THREAD: &str = "SELECT id, cwd, model, effort, access, native_id, provider, worktree, delegate, parent_turn, title, forked_from FROM thread";
 const TURN: &str = "SELECT id, thread_id, prompt, status, native_id, error, created_at, ended_at FROM turn";
 const APPROVAL: &str = "SELECT id, turn_id, kind, detail, reason, status, decision FROM approval";
+
+fn from_json<T: serde::de::DeserializeOwned>(r: &Row, column: usize) -> rusqlite::Result<Option<T>> {
+    let text: Option<String> = r.get(column)?;
+    text.map(|t| serde_json::from_str(&t))
+        .transpose()
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, e.into()))
+}
 
 fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
     Ok(Thread {
@@ -409,12 +421,11 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         access: r.get(4)?,
         native_id: r.get(5)?,
         provider: r.get(6)?,
-        worktree: r.get::<_, Option<String>>(7)?.map(|w| serde_json::from_str(&w)).transpose().map_err(
-            |e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, e.into()),
-        )?,
+        worktree: from_json(r, 7)?,
         delegate: r.get(8)?,
         parent_turn: r.get(9)?,
         title: r.get(10)?,
+        forked_from: from_json(r, 11)?,
     })
 }
 
@@ -449,6 +460,20 @@ pub fn thread(db: &Connection, id: &str) -> Result<Option<Thread>> {
 
 pub fn turn(db: &Connection, id: &str) -> Result<Option<Turn>> {
     Ok(db.query_row(&format!("{TURN} WHERE id = ?1"), [id], turn_row).optional()?)
+}
+
+/// The turn that a prompt was added to while it ran, and the prompt's text.
+pub fn added_to(db: &Connection, id: &str) -> Result<Option<(Turn, String)>> {
+    let sql = "SELECT turn_id, text FROM item WHERE id = ?1 AND kind = 'prompt'";
+    let found = db.query_row(sql, [id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()?;
+    let Some((turn_id, text)) = found else { return Ok(None) };
+    Ok(turn(db, &turn_id)?.map(|t| (t, text)))
+}
+
+/// Whether an agent has taken up any prompt of this thread.
+pub fn has_history(db: &Connection, thread_id: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM turn WHERE thread_id = ?1 AND native_id IS NOT NULL)";
+    Ok(db.query_row(sql, [thread_id], |r| r.get(0))?)
 }
 
 pub fn queued_turns(db: &Connection, thread_id: &str) -> Result<Vec<Turn>> {

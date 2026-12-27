@@ -47,6 +47,7 @@ impl Demo {
             worktree: branch.map(|b| Worktree { repo: String::new(), path: String::new(), branch: b.into() }),
             delegate: false,
             parent_turn: parent.map(|t| t.id.clone()),
+            forked_from: None,
             title: None,
         };
         let saved = thread.clone();

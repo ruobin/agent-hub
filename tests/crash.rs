@@ -82,6 +82,7 @@ impl Crash {
             worktree: None,
             delegate: false,
             parent_turn: None,
+            forked_from: None,
             title: None,
         };
         self.client().await.call::<Thread>("thread.new", json!(thread)).await.unwrap().id
@@ -98,6 +99,11 @@ impl Crash {
 
     async fn send(&mut self, turn: &str) -> anyhow::Result<Turn> {
         let p = json!({ "thread_id": self.thread, "turn_id": turn, "prompt": "do it" });
+        self.client().await.call("turn.send", p).await
+    }
+
+    async fn send_now(&mut self, id: &str) -> anyhow::Result<Turn> {
+        let p = json!({ "thread_id": self.thread, "turn_id": id, "prompt": "this too", "now": true });
         self.client().await.call("turn.send", p).await
     }
 
@@ -196,6 +202,11 @@ with_all!(
     a_prompt_that_kills_the_agent_is_not_sent_forever,
     an_unreadable_history_needs_review,
     a_stopped_prompt_is_not_sent_again,
+    an_added_prompt_joins_the_turn,
+    an_added_prompt_that_comes_too_late_is_the_next_turn,
+    a_stop_also_drops_what_was_added,
+    a_crash_does_not_send_what_was_added_twice,
+    a_copy_runs_alongside,
 );
 
 async fn c1_before_the_prompt_is_saved(p: Provider) {
@@ -1199,4 +1210,137 @@ async fn usage_comes_from_each_agent_and_is_kept_for_a_while() {
     assert_eq!(c.log("usage").len(), 1, "asked once for both");
     let pid: i32 = c.log("usage")[0].parse().unwrap();
     eventually("Claude to close", async || (!running(pid)).then_some(())).await;
+}
+
+/// Starts a turn that waits halfway, and adds a prompt to it.
+async fn add(p: Provider, mode: &str) -> (Crash, String, String) {
+    let mut c = Crash::new(p, "stop halfway", "").await;
+    let (first, second) = (new_id(), new_id());
+    c.send(&first).await.unwrap();
+    c.until("text", |s| s.items.iter().any(|i| i.text == "first ")).await;
+    c.mode(mode);
+    assert_eq!(c.send_now(&second).await.unwrap().id, first);
+    (c, first, second)
+}
+
+fn added(s: &Snapshot) -> &Item {
+    s.items.iter().find(|i| i.kind == ItemKind::Prompt).unwrap()
+}
+
+async fn an_added_prompt_joins_the_turn(p: Provider) {
+    let (mut c, first, second) = add(p, "join").await;
+    let snap = c.over(TurnStatus::Completed).await;
+    let item = added(&snap);
+    assert_eq!((&item.id, &item.turn_id), (&second, &first));
+    assert_eq!((item.status, item.text.as_str()), (ItemStatus::Completed, "this too"));
+    // Asked again after a lost answer, it does nothing.
+    assert_eq!(c.send_now(&second).await.unwrap().id, first);
+    assert!(c.send(&second).await.is_err(), "another prompt under the same ID");
+    assert_eq!((c.snapshot().await.turns.len(), c.log("prompts").len()), (1, 2));
+}
+
+async fn an_added_prompt_that_comes_too_late_is_the_next_turn(p: Provider) {
+    if p == Provider::Antigravity {
+        return; // It answers the same either way.
+    }
+    let (mut c, _, second) = add(p, "next").await;
+    if p == Provider::Codex {
+        c.until("the next turn", |s| s.turns.len() == 2).await;
+        c.mode("finish");
+    }
+    let snap = c.until("both", |s| s.turns.len() == 2 && s.turns.iter().all(|t| t.status.is_over())).await;
+    assert_eq!((&snap.turns[1].id, snap.turns[1].prompt.as_str()), (&second, "this too"));
+    assert!(snap.turns.iter().all(|t| t.status == TurnStatus::Completed), "{:?}", snap.turns);
+    assert_eq!(added(&snap).status, ItemStatus::Interrupted);
+}
+
+async fn a_stop_also_drops_what_was_added(p: Provider) {
+    let (mut c, _, _) = add(p, "lose the prompt").await;
+    eventually("the second prompt", async || (c.log("prompts").len() == 2).then_some(())).await;
+    c.mode("finish");
+    c.stop().await;
+    let snap = c.over(TurnStatus::Interrupted).await;
+    if p != Provider::Antigravity {
+        assert_eq!(added(&snap).status, ItemStatus::Interrupted);
+    }
+}
+
+async fn a_crash_does_not_send_what_was_added_twice(p: Provider) {
+    let (mut c, _, _) = add(p, "lose the prompt").await;
+    eventually("the second prompt", async || (c.log("prompts").len() == 2).then_some(())).await;
+    c.mode("finish");
+    c.crash();
+    c.over(TurnStatus::Interrupted).await;
+    assert_eq!(c.log("prompts").len(), 2);
+}
+
+/// The agent gets the first one, and the other once that has joined.
+#[tokio::test]
+async fn several_prompts_are_added_one_by_one() {
+    let (mut c, _, second) = add(Provider::Codex, "lose the prompt").await;
+    let third = new_id();
+    c.send_now(&third).await.unwrap();
+    eventually("a prompt", async || (c.log("prompts").len() == 2).then_some(())).await;
+    c.mode("finish");
+    c.stop().await;
+    let snap = c.over(TurnStatus::Interrupted).await;
+    let ids: Vec<_> = snap.items.iter().filter(|i| i.kind == ItemKind::Prompt).map(|i| &i.id).collect();
+    assert_eq!(ids, [&second, &third]);
+    assert!(!c.log("prompts").contains(&third));
+    // Without a turn to join, it is a prompt like any other.
+    let fourth = new_id();
+    assert_eq!(c.send_now(&fourth).await.unwrap().id, fourth);
+    c.until("the turn", |s| s.turns.len() == 2 && s.turns[1].status == TurnStatus::Completed).await;
+}
+
+async fn a_copy_runs_alongside(p: Provider) {
+    let mut c = Crash::new(p, "stop halfway", "").await;
+    let source = c.thread.clone();
+    let (id, turn) = (new_id(), new_id());
+    let request = |worktree: bool| json!({ "from": source, "id": id, "turn_id": turn, "prompt": "aside", "worktree": worktree });
+    let early = c.client().await.call::<Thread>("thread.fork", request(false)).await.unwrap_err();
+    assert!(early.to_string().contains("nothing to copy"), "{early}");
+    c.send(&new_id()).await.unwrap();
+    let native = c.until("text", |s| !s.items.is_empty()).await.thread.native_id.unwrap();
+    c.mode("finish");
+    // The folder is no repository, and a failed try leaves nothing.
+    assert!(c.client().await.call::<Thread>("thread.fork", request(true)).await.is_err());
+    let made: Thread = c.client().await.call("thread.fork", request(false)).await.unwrap();
+    assert_eq!((&made.id, made.native_id, made.provider), (&id, None, p));
+    c.thread = id.clone();
+    let copy = c.over(TurnStatus::Completed).await;
+    assert_eq!((copy.turns[0].id.as_str(), copy.turns[0].prompt.as_str()), (turn.as_str(), "aside"));
+    assert_eq!(copy.thread.forked_from.unwrap().thread_id, source);
+    assert_ne!(copy.thread.native_id.as_ref(), Some(&native));
+    assert_eq!(c.log("forks"), [native]);
+    // The same request again finds the first one.
+    c.client().await.call::<Thread>("thread.fork", request(false)).await.unwrap();
+    assert_eq!((c.snapshot().await.turns.len(), c.log("forks").len()), (1, 1));
+    // Later it continues its own conversation.
+    c.crash();
+    c.send(&new_id()).await.unwrap();
+    c.until("another turn", |s| s.turns.len() == 2 && s.turns[1].status == TurnStatus::Completed).await;
+    assert_eq!(c.log("forks").len(), 1);
+}
+
+#[tokio::test]
+async fn a_copy_gets_a_worktree_and_survives_a_crash_before_its_prompt() {
+    let mut c = Crash::new(Provider::Claude, "stop halfway", "").await;
+    let repo = repo(&c);
+    let t = c.worktree(&repo.join("sub"), None).await.unwrap();
+    c.thread = t.id.clone();
+    c.send(&new_id()).await.unwrap();
+    c.until("text", |s| !s.items.is_empty()).await;
+    c.mode("lose the prompt");
+    let id = new_id();
+    let request = json!({ "from": t.id, "id": id, "turn_id": new_id(), "prompt": "aside", "worktree": true });
+    let made: Thread = c.client().await.call("thread.fork", request).await.unwrap();
+    assert_ne!(made.cwd, t.cwd);
+    assert!(std::path::Path::new(&made.cwd).join("a").exists());
+    eventually("the prompt", async || (c.log("prompts").len() == 2).then_some(())).await;
+    c.mode("finish");
+    c.crash();
+    c.thread = id;
+    c.over(TurnStatus::Completed).await;
+    assert_eq!(c.log("forks").len(), 2, "copied again, as the first copy was never saved");
 }

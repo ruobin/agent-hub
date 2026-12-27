@@ -47,6 +47,7 @@ impl Daemon {
             worktree: None,
             delegate: false,
             parent_turn,
+            forked_from: None,
             title: None,
         };
         self.run(self.hub.new_thread(thread)).unwrap().id
