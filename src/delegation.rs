@@ -138,6 +138,7 @@ impl Hub {
             worktree: None,
             delegate: false,
             parent_turn: Some(turn),
+            title: Some(title(&task.task)),
         };
         let mut prompt = format!(
             "Another agent gave you this task. It sees only your last message, so put your whole answer there.\n\n{}",

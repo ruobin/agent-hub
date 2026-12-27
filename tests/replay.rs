@@ -128,6 +128,7 @@ async fn new_thread(hub: &Hub, cwd: &std::path::Path) -> String {
         worktree: None,
         delegate: false,
         parent_turn: None,
+        title: None,
     };
     hub.new_thread(thread).await.unwrap().id
 }
@@ -193,8 +194,8 @@ async fn an_approval_is_asked_and_answered() {
     });
     let approval = approval.await;
     assert!(approval.detail.contains("printf"), "{approval:?}");
-    let listed = t.hub.store.read(|db, _| store::list(db)).await.unwrap();
-    assert_eq!(listed[0].open_approvals, 1);
+    let listed = t.hub.store.read(|db, _| store::list(db, false)).await.unwrap();
+    assert_eq!(listed[0].approvals.len(), 1);
     t.hub.answer(approval.id.clone(), Decision::Accept).await.unwrap();
     t.status(&turn.id, TurnStatus::Completed).await;
     assert!(t.hub.answer(approval.id.clone(), Decision::Accept).await.is_err());
@@ -323,7 +324,7 @@ async fn two_threads_run_at_once_over_the_api() {
         running.push((client, thread));
     }
     let list: Vec<ThreadSummary> = running[0].0.call("thread.list", json!({})).await.unwrap();
-    assert!(list.iter().all(|s| s.last_turn.as_ref().unwrap().status == TurnStatus::Running));
+    assert!(list.iter().all(|s| s.status == Some(TurnStatus::Running)));
     for (mut client, thread) in running {
         let _: serde_json::Value = client.call("thread.stop", json!({ "thread_id": thread })).await.unwrap();
     }
@@ -348,4 +349,187 @@ async fn a_stop_that_codex_ignores_leaves_other_threads_recoverable() {
     t.thread = other;
     let next = t.send("go on").await;
     t.status(&next.id, TurnStatus::Completed).await;
+}
+
+/// A client of the daemon's API, which runs until the test ends.
+async fn serve(t: &Test) -> Client {
+    let (listener, address) = api::listen(t.dir.path()).await.unwrap();
+    tokio::spawn(api::serve(listener, t.hub.clone(), address.token));
+    Client::connect(t.dir.path()).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_list_can_be_watched() {
+    let mut t = Test::with_fake("ask", Duration::from_secs(10)).await;
+    let mut calls = serve(&t).await;
+    let mut watch = Client::connect(t.dir.path()).await.unwrap();
+    let start: HubSnapshot = watch.call("hub.watch", json!({})).await.unwrap();
+    assert_eq!((start.threads.len(), start.threads[0].status), (1, None));
+    let mut single = Client::connect(t.dir.path()).await.unwrap();
+    single.call::<Snapshot>("thread.watch", json!({ "thread_id": t.thread })).await.unwrap();
+
+    // Keeps a list the way a window would, until the thread looks as wanted.
+    let mut threads: std::collections::HashMap<String, ThreadSummary> =
+        start.threads.into_iter().map(|t| (t.thread.id.clone(), t)).collect();
+    let mut last = start.seq;
+    let mut until = async |id: &str, f: &dyn Fn(&ThreadSummary) -> bool| {
+        while !threads.get(id).is_some_and(f) {
+            let next = tokio::time::timeout(Duration::from_secs(20), watch.event()).await;
+            let e = next.expect("the change never came").unwrap();
+            assert!(e.seq > last);
+            last = e.seq;
+            let Event::Thread { summary } = e.event else { panic!("{e:?}") };
+            assert_eq!(e.thread_id, summary.thread.id);
+            threads.insert(e.thread_id, summary);
+        }
+        threads.clone()
+    };
+    let other = new_thread(&t.hub, t.dir.path()).await;
+    until(&other, &|s| s.status.is_none()).await;
+
+    let id = t.thread.clone();
+    let turn = t.send("\nFirst line\nsecond").await;
+    let asked = until(&id, &|s| !s.approvals.is_empty()).await[&id].clone();
+    assert_eq!((asked.title.as_str(), asked.status), ("First line", Some(TurnStatus::Running)));
+    // A prompt that waits does not hide the turn at work, or what it asks.
+    let waiting = t.send("later").await;
+    t.status(&waiting.id, TurnStatus::Queued).await;
+    let list: Vec<ThreadSummary> = calls.call("thread.list", json!({})).await.unwrap();
+    assert_eq!((list[0].status, list[0].approvals.len()), (Some(TurnStatus::Running), 1));
+
+    let archive = |id: &str, archived: bool| json!({ "thread_id": id, "archived": archived });
+    let e = calls.call::<serde_json::Value>("thread.archive", archive(&id, true)).await.unwrap_err();
+    assert!(e.to_string().contains("is working"), "{e}");
+    t.hub.stop(&id).await.unwrap();
+    let over = until(&id, &|s| s.status == Some(TurnStatus::Interrupted)).await[&id].clone();
+    assert!(over.approvals.is_empty() && over.title == "First line");
+    calls.call::<serde_json::Value>("thread.archive", archive(&id, true)).await.unwrap();
+    until(&id, &|s| s.archived).await;
+    let list: Vec<ThreadSummary> = calls.call("thread.list", json!({})).await.unwrap();
+    assert_eq!(list.iter().map(|t| &t.thread.id).collect::<Vec<_>>(), [&other]);
+    // A new prompt brings it back.
+    std::fs::write(t.dir.path().join("mode"), "finish").unwrap();
+    t.send("again").await;
+    let threads = until(&id, &|s| !s.archived && s.status == Some(TurnStatus::Completed)).await;
+    // What the changes add up to is what a new reader gets.
+    let list: Vec<ThreadSummary> = calls.call("thread.list", json!({})).await.unwrap();
+    assert_eq!(list.len(), threads.len());
+    for t in list {
+        assert_eq!(json!(threads[&t.thread.id]), json!(t));
+    }
+    assert!(calls.call::<serde_json::Value>("thread.archive", archive("nope", true)).await.is_err());
+
+    // Whoever watches one thread is not told about the list.
+    loop {
+        match single.event().await.unwrap().event {
+            Event::Thread { .. } => panic!("not asked for"),
+            Event::Turn { turn: ended } if ended.status == TurnStatus::Completed => break,
+            Event::Turn { turn: ended } if ended.id == turn.id && ended.status.is_over() => {
+                assert!(ended.ended_at.unwrap() >= ended.created_at);
+            }
+            _ => {}
+        }
+    }
+    t.hub.shutdown().await;
+}
+
+fn old_turn(thread: &str, status: TurnStatus, prompt: &str) -> Turn {
+    Turn {
+        id: new_id(),
+        thread_id: thread.into(),
+        prompt: prompt.into(),
+        status,
+        native_id: None,
+        error: None,
+        created_at: 1,
+        ended_at: None,
+    }
+}
+
+async fn add_turns(hub: &Hub, turns: Vec<(Turn, usize)>) {
+    let save = move |tx: &mut store::Tx| {
+        for (turn, text) in &turns {
+            tx.save_turn(turn)?;
+            let item = Item {
+                id: new_id(),
+                turn_id: turn.id.clone(),
+                native_id: "x".into(),
+                kind: ItemKind::Message,
+                status: ItemStatus::Completed,
+                title: String::new(),
+                text: "x".repeat(*text),
+                exit_code: None,
+                output_file: None,
+            };
+            tx.save_item(&turn.thread_id, &item)?;
+        }
+        Ok(())
+    };
+    hub.store.write(save).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_long_thread_comes_in_parts() {
+    let t = Test::with_fake("finish", Duration::from_secs(10)).await;
+    let mut client = serve(&t).await;
+    // One turn is larger than a part should be, and larger than a WebSocket frame may be by default.
+    let size = |n| if n == 30 { 20_000_000 } else { 10 };
+    let turns: Vec<_> =
+        (0..45).map(|n| (old_turn(&t.thread, TurnStatus::Completed, &n.to_string()), size(n))).collect();
+    let ids: Vec<_> = turns.iter().map(|(t, _)| t.id.clone()).collect();
+    add_turns(&t.hub, turns).await;
+    let snap: Snapshot = client.call("thread.watch", json!({ "thread_id": t.thread })).await.unwrap();
+    let mut parts = vec![Page { turns: snap.turns, items: snap.items, more: snap.more }];
+    while parts[0].more {
+        let p = json!({ "thread_id": t.thread, "before": parts[0].turns[0].id });
+        parts.insert(0, client.call("thread.history", p).await.unwrap());
+    }
+    assert_eq!(parts.iter().map(|p| p.turns.len()).collect::<Vec<_>>(), [10, 20, 1, 14]);
+    let got: Vec<_> = parts.iter().flat_map(|p| &p.turns).map(|t| t.id.clone()).collect();
+    assert_eq!(got, ids);
+    let owners: Vec<_> = parts.iter().flat_map(|p| &p.items).map(|i| i.turn_id.clone()).collect();
+    assert_eq!(owners, ids);
+
+    let other = new_thread(&t.hub, t.dir.path()).await;
+    let p = json!({ "thread_id": other, "before": ids[3] });
+    assert!(client.call::<Page>("thread.history", p).await.is_err());
+    // The turn at work is there however many prompts wait behind it.
+    let mut turns = vec![(old_turn(&other, TurnStatus::Completed, "old"), 1)];
+    turns.push((old_turn(&other, TurnStatus::Running, "now"), 1));
+    turns.extend((0..30).map(|_| (old_turn(&other, TurnStatus::Queued, "later"), 1)));
+    add_turns(&t.hub, turns).await;
+    let snap = t.hub.snapshot(other).await.unwrap();
+    assert_eq!((snap.turns.len(), snap.turns[0].status, snap.more), (31, TurnStatus::Running, true));
+}
+
+#[tokio::test]
+async fn output_read_midway_joins_what_comes_live() {
+    let mut t = Test::new("command_output_streaming", Setup::default()).await;
+    let turn = t.send("print lines").await;
+    let mut read: Vec<OutputEnd> = Vec::new();
+    let (mut live, mut item) = (Vec::new(), String::new());
+    loop {
+        let e = t.events.recv().await.unwrap();
+        match e.event {
+            Event::Output { item_id, text } => {
+                live.push((e.seq, text));
+                read.push(t.hub.output(item_id.clone(), 1 << 20).await.unwrap());
+                item = item_id;
+            }
+            Event::Turn { turn: ended } if ended.id == turn.id && ended.status.is_over() => break,
+            _ => {}
+        }
+    }
+    let whole = t.hub.output(item.clone(), 1 << 20).await.unwrap();
+    assert!(whole.whole && whole.text.contains("stream line 2"), "{whole:?}");
+    assert!(!read.is_empty());
+    for start in read {
+        let rest: String = live.iter().filter(|(seq, _)| *seq > start.seq).map(|(_, t)| t.as_str()).collect();
+        assert_eq!(start.text + &rest, whole.text);
+    }
+    let end = t.hub.output(item, 5).await.unwrap();
+    assert!(!end.whole && end.text.len() == 5 && whole.text.ends_with(&end.text));
+    let message = t.snapshot().await.items.into_iter().find(|i| i.kind == ItemKind::Message).unwrap();
+    assert_eq!(t.hub.output(message.id, 5).await.unwrap().text, "");
+    assert!(t.hub.output("nope".into(), 5).await.is_err());
 }

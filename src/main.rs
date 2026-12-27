@@ -71,8 +71,19 @@ enum Command {
         #[arg(long)]
         ignored: bool,
     },
+    /// Hide a finished thread, and those it delegated to, from the list. Nothing is deleted
+    Archive {
+        thread: String,
+        /// Show it again
+        #[arg(long)]
+        undo: bool,
+    },
     /// List threads
-    List,
+    List {
+        /// Those that are archived
+        #[arg(long)]
+        archived: bool,
+    },
     /// Serve a thread's agent, which runs this itself
     #[command(hide = true)]
     Mcp { thread: String, home: PathBuf },
@@ -154,6 +165,7 @@ async fn run(command: Command) -> Result<ExitCode> {
                 worktree: None,
                 delegate: new.delegate,
                 parent_turn: None,
+                title: None,
             };
             let thread: Thread = if new.worktree {
                 let request = json!({ "thread": thread, "branch": new.branch });
@@ -227,19 +239,23 @@ async fn run(command: Command) -> Result<ExitCode> {
             let w: Worktree = hub.call("thread.remove_worktree", request).await?;
             println!("removed {}; branch {} is still there", clean(&w.path), clean(&w.branch));
         }
-        Command::List => {
-            let threads: Vec<ThreadSummary> = hub.call("thread.list", json!({})).await?;
+        Command::Archive { thread, undo } => {
+            let id = find(&mut hub, "thread", &thread).await?;
+            let _: Value = hub.call("thread.archive", json!({ "thread_id": id, "archived": !undo })).await?;
+        }
+        Command::List { archived } => {
+            let threads: Vec<ThreadSummary> =
+                hub.call("thread.list", json!({ "archived": archived })).await?;
             for t in threads {
-                let status = match &t.last_turn {
-                    _ if t.open_approvals > 0 => "needs approval",
-                    Some(turn) => turn.status.as_str(),
+                let status = match t.status {
+                    _ if !t.approvals.is_empty() => "needs approval",
+                    Some(status) => status.as_str(),
                     None => "new",
                 };
-                let prompt = t.last_turn.map(|t| t.prompt).unwrap_or_default();
-                let first: String = prompt.lines().next().unwrap_or_default().chars().take(50).collect();
+                let title: String = t.title.chars().take(50).collect();
                 let by = t.parent.map(|p| format!("  (for {})", &p[..8])).unwrap_or_default();
                 let (id, agent) = (&t.thread.id[..8], t.thread.provider.as_str());
-                println!("{id}  {agent:6}  {status:14}  {}  {}{by}", clean(&t.thread.cwd), clean(&first));
+                println!("{id}  {agent:6}  {status:14}  {}  {}{by}", clean(&t.thread.cwd), clean(&title));
             }
         }
     }
@@ -379,6 +395,7 @@ impl View {
                 }
                 Event::Output { .. } => {}
                 Event::Approval { approval } => self.approval(&approval),
+                Event::Thread { .. } => {}
                 Event::Lagged => {
                     self.line();
                     bail!("fell behind the daemon; run `hub watch` to catch up");

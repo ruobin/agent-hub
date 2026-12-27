@@ -5,6 +5,7 @@ use crate::actor::{self, Reply, Request};
 use crate::claude::ClaudeConfig;
 use crate::codex::SessionConfig;
 use crate::model::*;
+use crate::output::{self, Outputs};
 use crate::process::crash_point;
 use crate::providers::Providers;
 use crate::store::{self, Store};
@@ -17,7 +18,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-pub const SNAPSHOT_TURNS: u32 = 20;
+/// How much of a thread goes out at once.
+pub const PAGE_TURNS: usize = 20;
+pub const PAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_OUTPUT: u64 = 1024 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Config {
@@ -90,6 +94,7 @@ pub struct Hub {
     /// Held while a delegated task starts.
     pub(crate) delegating: tokio::sync::Mutex<()>,
     providers: Arc<Providers>,
+    outputs: Outputs,
     actors: Mutex<HashMap<String, mpsc::Sender<Request>>>,
     /// Held for as long as the daemon runs, so a second one cannot start.
     _lock: std::fs::File,
@@ -127,6 +132,7 @@ impl Hub {
             config: Arc::new(config),
             delegating: Default::default(),
             providers,
+            outputs: Default::default(),
             actors: Mutex::default(),
             _lock: lock,
         });
@@ -154,8 +160,8 @@ impl Hub {
             return Ok(actor);
         }
         let (tx, rx) = mpsc::channel(64);
-        let (store, config) = (self.store.clone(), self.config.clone());
-        tokio::spawn(actor::run(store, config, self.providers.clone(), thread, rx));
+        let (store, config, outputs) = (self.store.clone(), self.config.clone(), self.outputs.clone());
+        tokio::spawn(actor::run(store, config, self.providers.clone(), outputs, thread, rx));
         actors.insert(thread_id.to_owned(), tx.clone());
         Ok(tx)
     }
@@ -169,11 +175,10 @@ impl Hub {
 
     /// A crash between making a worktree and saving its thread leaves one that nobody uses.
     async fn warn_about_lost_worktrees(&self) -> Result<()> {
-        let threads = self.store.read(|db, _| store::list(db)).await?;
-        let paths: Vec<_> = threads.into_iter().filter_map(|t| t.thread.worktree).map(|w| w.path).collect();
+        let worktrees = self.store.read(|db, _| store::worktrees(db)).await?;
         for dir in std::fs::read_dir(self.config.worktree_dir())? {
             let dir = dir?.path();
-            if !paths.iter().any(|p| Path::new(p).starts_with(&dir)) {
+            if !worktrees.iter().any(|w| Path::new(&w.path).starts_with(&dir)) {
                 tracing::warn!("no thread uses {}; remove it with `git worktree remove`", dir.display());
             }
         }
@@ -218,7 +223,7 @@ impl Hub {
         }
         self.store
             .write(move |tx| {
-                store::add_thread(&tx.db, &thread)?;
+                tx.add_thread(&thread)?;
                 Ok(thread)
             })
             .await
@@ -249,7 +254,38 @@ impl Hub {
     }
 
     pub async fn snapshot(&self, thread_id: String) -> Result<Snapshot> {
-        self.store.read(move |db, seq| store::snapshot(db, seq, &thread_id, SNAPSHOT_TURNS)).await
+        self.store.read(move |db, seq| store::snapshot(db, seq, &thread_id, PAGE_TURNS, PAGE_BYTES)).await
+    }
+
+    /// Turns older than `before`.
+    pub async fn history(&self, thread_id: String, before: String) -> Result<Page> {
+        self.store.read(move |db, _| store::page(db, &thread_id, Some(&before), PAGE_TURNS, PAGE_BYTES)).await
+    }
+
+    pub async fn archive(&self, thread_id: String, archived: bool) -> Result<()> {
+        self.store.write(move |tx| tx.archive(&thread_id, archived)).await
+    }
+
+    /// The end of what a command printed so far.
+    pub async fn output(&self, item_id: String, bytes: u64) -> Result<OutputEnd> {
+        let (outputs, dir, max) = (self.outputs.clone(), self.config.output_dir(), bytes.min(MAX_OUTPUT));
+        self.store
+            .read(move |db, seq| {
+                let end = match store::item_file(db, &item_id)? {
+                    Some(name) => match outputs.lock().unwrap().get_mut(&item_id) {
+                        Some(file) => file.end(max)?,
+                        // The item is saved just before the first of its output.
+                        None => match output::end_of(&dir.join(name), max) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (vec![], true),
+                            end => end?,
+                        },
+                    },
+                    None => (vec![], true),
+                };
+                let (text, whole) = output::text(end);
+                Ok(OutputEnd { seq, text, whole })
+            })
+            .await
     }
 
     /// Ends every agent, marking turns in progress as interrupted.

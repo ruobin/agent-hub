@@ -1,6 +1,6 @@
 # Desktop app
 
-**Status:** a proposal, not built. The [mockup](https://claude.ai/artifact/HtwWthAWjnsTf54ZzWs9sD) is private to
+**Status:** the daemon is ready for it. The app itself is not built. The [mockup](https://claude.ai/artifact/HtwWthAWjnsTf54ZzWs9sD) is private to
 the owner. Its threads are invented.
 
 A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-desk`. The command line stays.
@@ -28,20 +28,30 @@ A native Mac window for the daemon, in Rust with GPUI Kit, like `gpui-trading-de
 - A Mac notification tells when a thread needs an approval or ends while the app is in the background.
 - It is a second crate in this repository, `app/`, so the daemon builds without GPUI.
 
-## What the daemon still needs
+## What the daemon offers it
 
-| Missing today | Addition |
+Added for the app, and usable by any client:
+
+| Request | What it gives |
 |---|---|
-| A client can only watch threads one by one, and is not told about new ones | `hub.watch`: the list, then each change to any thread's state and approvals |
-| The list has the number of approvals, not what they ask | Open approvals in `hub.watch` |
-| Threads have no title, and times are stored but not sent | The first line of the first prompt as the title, and both times |
-| The whole thread comes in one message | The latest turns first, and older ones on request |
-| Command output is a file that wraps when long | A request that returns its end, in order |
-| Finished threads stay in the list forever | `thread.archive`, which hides and deletes nothing |
+| `hub.watch` | All threads that are not archived, then each one again whenever it changes: title, state, open approvals, times. New and archived threads come this way too |
+| `thread.watch` | As before: a thread's latest turns, then every change. `more` says whether there are older turns |
+| `thread.history` | The turns before a given one |
+| `item.output` | The end of what a command printed, in order, also while it runs |
+| `thread.archive` | Hides a finished thread and those it delegated to, or shows them again. A new prompt also brings it back |
+
+- **One connection per watch.** A watch ends when its connection does. The app keeps one for the list and one for
+  the open thread.
+- **No gaps or repeats.** Answers that go with live events carry `seq`. Skip events up to that number, and add
+  the later ones.
+- After `lagged`, watch again. It means the client was too slow.
+- A part of a thread has at most 20 turns and about 4 MB, but always one whole turn, and always every turn that is
+  waiting or at work.
+- A title is the first line of the first prompt, or of the task if another agent gave it.
 
 ## Order
 
-1. The daemon additions, with tests.
+1. The daemon additions, with tests. Done 2026-12-27.
 2. A window that only reads: list and conversation.
 3. Approvals, prompts, stop, retry and new threads.
 4. Notifications, starting the daemon, and an installed app.

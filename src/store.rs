@@ -2,14 +2,15 @@
 
 use crate::model::*;
 use crate::process::ProcessId;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Each entry takes the database one version further. Never change one that has shipped.
-const MIGRATIONS: [&str; 7] = [
+const MIGRATIONS: [&str; 8] = [
     "
 CREATE TABLE thread (
   seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL,
@@ -61,6 +62,15 @@ ALTER TABLE thread ADD COLUMN delegate INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE thread ADD COLUMN parent_turn TEXT REFERENCES turn(id);
 CREATE INDEX thread_by_parent ON thread(parent_turn) WHERE parent_turn IS NOT NULL;
 ",
+    // A delegated prompt starts with our own words, and the task follows after an empty line.
+    "
+ALTER TABLE turn ADD COLUMN ended_at INTEGER;
+ALTER TABLE thread ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE thread ADD COLUMN title TEXT;
+UPDATE thread SET title = (
+  SELECT substr(prompt, instr(prompt, char(10, 10)) + 2, 200) FROM turn WHERE thread_id = thread.id ORDER BY seq LIMIT 1)
+WHERE parent_turn IS NOT NULL;
+",
 ];
 
 /// Streamed text is shown at once, but may wait this long to be saved.
@@ -87,6 +97,8 @@ pub struct Store {
 pub struct Tx<'a> {
     pub db: rusqlite::Transaction<'a>,
     events: Vec<(String, Event)>,
+    /// Threads whose summary may be different now.
+    changed: BTreeSet<String>,
 }
 
 /// Streamed pieces: sent out at once, and saved a little later.
@@ -111,13 +123,17 @@ impl Stream {
 impl Worker {
     fn write<T>(&mut self, f: impl FnOnce(&mut Tx) -> Result<T>) -> Result<T> {
         let (out, events) = {
-            let mut tx = Tx { db: self.conn.transaction()?, events: Vec::new() };
+            let mut tx = Tx { db: self.conn.transaction()?, events: Vec::new(), changed: BTreeSet::new() };
             // First, because finishing an item deletes its chunks.
             for (item_id, text) in &self.unsaved {
                 let sql = "INSERT INTO item_chunk (item_id, text) VALUES (?1, ?2)";
                 tx.db.execute(sql, [item_id, text])?;
             }
             let out = f(&mut tx)?;
+            for id in std::mem::take(&mut tx.changed) {
+                let summary = summary(&tx.db, &id)?;
+                tx.emit(&id, Event::Thread { summary });
+            }
             tx.db.commit()?;
             (out, tx.events)
         };
@@ -237,13 +253,60 @@ impl Tx<'_> {
         self.events.push((thread_id.to_owned(), event));
     }
 
+    pub fn add_thread(&mut self, t: &Thread) -> Result<()> {
+        let worktree = t.worktree.as_ref().map(serde_json::to_string).transpose()?;
+        self.db.execute(
+            "INSERT INTO thread (id, cwd, model, effort, access, provider, worktree, delegate, parent_turn, title)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                t.id,
+                t.cwd,
+                t.model,
+                t.effort,
+                t.access,
+                t.provider,
+                worktree,
+                t.delegate,
+                t.parent_turn,
+                t.title
+            ],
+        )?;
+        self.changed.insert(t.id.clone());
+        Ok(())
+    }
+
+    /// Hides a thread and those it delegated to from the list, or shows them again.
+    pub fn archive(&mut self, id: &str, archived: bool) -> Result<()> {
+        thread(&self.db, id)?.ok_or_else(|| anyhow!("no thread {id}"))?;
+        let mut ids = vec![id.to_owned()];
+        ids.extend(children(&self.db, id, None)?.into_iter().map(|c| c.thread.id));
+        for id in ids {
+            let sql = "SELECT EXISTS (SELECT 1 FROM turn WHERE thread_id = ?1
+                       AND status IN ('queued', 'starting', 'running'))";
+            if archived && self.db.query_row(sql, [&id], |r| r.get(0))? {
+                bail!("thread {} is working; stop it first", id.get(..8).unwrap_or(&id));
+            }
+            self.set_archived(&id, archived)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_archived(&mut self, id: &str, archived: bool) -> Result<()> {
+        let sql = "UPDATE thread SET archived = ?2 WHERE id = ?1 AND archived <> ?2";
+        if self.db.execute(sql, params![id, archived])? > 0 {
+            self.changed.insert(id.to_owned());
+        }
+        Ok(())
+    }
+
     pub fn save_turn(&mut self, t: &Turn) -> Result<()> {
         self.db.execute(
-            "INSERT INTO turn (id, thread_id, prompt, status, native_id, error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (id) DO UPDATE SET status = ?4, native_id = ?5, error = ?6",
-            params![t.id, t.thread_id, t.prompt, t.status, t.native_id, t.error],
+            "INSERT INTO turn (id, thread_id, prompt, status, native_id, error, created_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (id) DO UPDATE SET status = ?4, native_id = ?5, error = ?6, ended_at = ?8",
+            params![t.id, t.thread_id, t.prompt, t.status, t.native_id, t.error, t.created_at, t.ended_at],
         )?;
+        self.changed.insert(t.thread_id.clone());
         self.emit(&t.thread_id, Event::Turn { turn: t.clone() });
         Ok(())
     }
@@ -270,6 +333,7 @@ impl Tx<'_> {
              ON CONFLICT (id) DO UPDATE SET status = ?6, decision = ?7",
             params![a.id, a.turn_id, a.kind, a.detail, a.reason, a.status, a.decision],
         )?;
+        self.changed.insert(thread_id.to_owned());
         self.emit(thread_id, Event::Approval { approval: a.clone() });
         Ok(())
     }
@@ -286,14 +350,13 @@ impl Tx<'_> {
             approval.status = ApprovalStatus::Expired;
             self.save_approval(&turn.thread_id, &approval)?;
         }
-        (turn.status, turn.error) = (status, error);
+        (turn.status, turn.error, turn.ended_at) = (status, error, Some(now()));
         self.save_turn(turn)
     }
 }
 
-const THREAD: &str =
-    "SELECT id, cwd, model, effort, access, native_id, provider, worktree, delegate, parent_turn FROM thread";
-const TURN: &str = "SELECT id, thread_id, prompt, status, native_id, error FROM turn";
+const THREAD: &str = "SELECT id, cwd, model, effort, access, native_id, provider, worktree, delegate, parent_turn, title FROM thread";
+const TURN: &str = "SELECT id, thread_id, prompt, status, native_id, error, created_at, ended_at FROM turn";
 const APPROVAL: &str = "SELECT id, turn_id, kind, detail, reason, status, decision FROM approval";
 
 fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
@@ -310,6 +373,7 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         )?,
         delegate: r.get(8)?,
         parent_turn: r.get(9)?,
+        title: r.get(10)?,
     })
 }
 
@@ -321,6 +385,8 @@ fn turn_row(r: &Row) -> rusqlite::Result<Turn> {
         status: r.get(3)?,
         native_id: r.get(4)?,
         error: r.get(5)?,
+        created_at: r.get(6)?,
+        ended_at: r.get(7)?,
     })
 }
 
@@ -334,16 +400,6 @@ fn approval_row(r: &Row) -> rusqlite::Result<Approval> {
         status: r.get(5)?,
         decision: r.get(6)?,
     })
-}
-
-pub fn add_thread(db: &Connection, t: &Thread) -> Result<()> {
-    let worktree = t.worktree.as_ref().map(serde_json::to_string).transpose()?;
-    db.execute(
-        "INSERT INTO thread (id, cwd, model, effort, access, provider, worktree, delegate, parent_turn)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![t.id, t.cwd, t.model, t.effort, t.access, t.provider, worktree, t.delegate, t.parent_turn],
-    )?;
-    Ok(())
 }
 
 pub fn thread(db: &Connection, id: &str) -> Result<Option<Thread>> {
@@ -483,13 +539,47 @@ pub fn approval(db: &Connection, id: &str) -> Result<Option<(Approval, String)>>
     Ok(Some((a, thread_id)))
 }
 
-/// A thread and its latest `limit` turns.
-pub fn snapshot(db: &Connection, seq: u64, id: &str, limit: u32) -> Result<Snapshot> {
+/// The latest turns, or those before the turn `before`. At most `limit` turns and about `bytes` of
+/// text, but always one turn, and every turn that is not over.
+pub fn page(
+    db: &Connection,
+    thread_id: &str,
+    before: Option<&str>,
+    limit: usize,
+    bytes: usize,
+) -> Result<Page> {
+    let seq_of = |id: &str| {
+        let sql = "SELECT seq FROM turn WHERE id = ?1 AND thread_id = ?2";
+        let seq: Option<i64> = db.query_row(sql, [id, thread_id], |r| r.get(0)).optional()?;
+        seq.ok_or_else(|| anyhow!("thread {thread_id} has no turn {id}"))
+    };
+    let before = before.map(seq_of).transpose()?.unwrap_or(i64::MAX);
+    let mut q = db.prepare(&format!("{TURN} WHERE thread_id = ?1 AND seq < ?2 ORDER BY seq DESC"))?;
+    let (mut found, mut size, mut more) = (Vec::new(), 0, false);
+    for turn in q.query_map(params![thread_id, before], turn_row)? {
+        let turn = turn?;
+        let may_leave_out = !found.is_empty() && turn.status.is_over();
+        if may_leave_out && found.len() >= limit {
+            more = true;
+            break;
+        }
+        let items = items(db, &turn.id)?;
+        size += turn.prompt.len() + items.iter().map(|i| i.title.len() + i.text.len()).sum::<usize>();
+        if may_leave_out && size > bytes {
+            more = true;
+            break;
+        }
+        found.push((turn, items));
+    }
+    found.reverse();
+    let (turns, items): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+    Ok(Page { turns, items: items.into_iter().flatten().collect(), more })
+}
+
+/// A thread and its latest turns, limited as in `page`.
+pub fn snapshot(db: &Connection, seq: u64, id: &str, limit: usize, bytes: usize) -> Result<Snapshot> {
     let thread = thread(db, id)?.ok_or_else(|| anyhow!("no thread {id}"))?;
-    let sql = format!("{TURN} WHERE thread_id = ?1 ORDER BY seq DESC LIMIT ?2");
-    let mut turns: Vec<Turn> =
-        db.prepare(&sql)?.query_map(params![id, limit], turn_row)?.collect::<rusqlite::Result<_>>()?;
-    turns.reverse();
+    let Page { turns, items, more } = page(db, id, None, limit, bytes)?;
     let delegated = children(db, id, None)?
         .into_iter()
         .filter_map(|c| {
@@ -497,34 +587,62 @@ pub fn snapshot(db: &Connection, seq: u64, id: &str, limit: u32) -> Result<Snaps
             Some(approvals(db, &turn.id).map(|a| (c.thread, a)))
         })
         .collect::<Result<_>>()?;
-    let mut snap = Snapshot { seq, thread, turns, items: vec![], approvals: vec![], delegated };
-    for t in &snap.turns {
-        snap.items.extend(items(db, &t.id)?);
-        snap.approvals.extend(approvals(db, &t.id)?);
+    let mut open = Vec::new();
+    for t in &turns {
+        open.extend(approvals(db, &t.id)?);
     }
-    Ok(snap)
+    Ok(Snapshot { seq, thread, turns, items, approvals: open, delegated, more })
 }
 
-pub fn list(db: &Connection) -> Result<Vec<ThreadSummary>> {
-    let threads: Vec<Thread> = db
-        .prepare(&format!("{THREAD} ORDER BY seq"))?
-        .query_map([], thread_row)?
+pub fn summary(db: &Connection, id: &str) -> Result<ThreadSummary> {
+    let thread = thread(db, id)?.ok_or_else(|| anyhow!("no thread {id}"))?;
+    let sql = "SELECT archived, created_at, (SELECT thread_id FROM turn WHERE id = parent_turn),
+                 coalesce(title, (SELECT substr(prompt, 1, 1000) FROM turn WHERE thread_id = thread.id
+                                  ORDER BY seq LIMIT 1), '')
+               FROM thread WHERE id = ?1";
+    let (archived, created_at, parent, named): (_, _, _, String) =
+        db.prepare_cached(sql)?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    // Prompts may be waiting behind the turn at work.
+    let sql = "SELECT id, status, error, coalesce(ended_at, created_at) FROM turn WHERE thread_id = ?1
+               ORDER BY status IN ('starting', 'running') DESC, seq DESC LIMIT 1";
+    let turn: Option<(String, _, _, _)> = db
+        .prepare_cached(sql)?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    let approvals = turn.as_ref().map(|t| approvals(db, &t.0)).transpose()?.unwrap_or_default();
+    let (status, error, updated_at) = turn.map_or((None, None, created_at), |(_, s, e, at)| (Some(s), e, at));
+    Ok(ThreadSummary {
+        thread,
+        title: title(&named),
+        status,
+        error,
+        approvals,
+        archived,
+        created_at,
+        updated_at,
+        parent,
+    })
+}
+
+/// The threads that are archived, or those that are not.
+pub fn list(db: &Connection, archived: bool) -> Result<Vec<ThreadSummary>> {
+    let ids: Vec<String> = db
+        .prepare("SELECT id FROM thread WHERE archived = ?1 ORDER BY seq")?
+        .query_map([archived], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut last = db.prepare(&format!("{TURN} WHERE thread_id = ?1 ORDER BY seq DESC LIMIT 1"))?;
-    let mut open = db.prepare(
-        "SELECT count(*) FROM turn JOIN approval ON approval.turn_id = turn.id
-         WHERE turn.thread_id = ?1 AND turn.status = 'running' AND approval.status = 'open'",
-    )?;
-    let mut parent = db.prepare("SELECT thread_id FROM turn WHERE id = ?1")?;
-    threads
-        .into_iter()
-        .map(|thread| {
-            let last_turn = last.query_row([&thread.id], turn_row).optional()?;
-            let open_approvals = open.query_row([&thread.id], |r| r.get(0))?;
-            let parent = parent.query_row([&thread.parent_turn], |r| r.get(0)).optional()?;
-            Ok(ThreadSummary { thread, last_turn, open_approvals, parent })
-        })
-        .collect()
+    ids.iter().map(|id| summary(db, id)).collect()
+}
+
+pub fn worktrees(db: &Connection) -> Result<Vec<Worktree>> {
+    let sql = format!("{THREAD} WHERE worktree IS NOT NULL");
+    let threads: Vec<Thread> =
+        db.prepare(&sql)?.query_map([], thread_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(threads.into_iter().filter_map(|t| t.worktree).collect())
+}
+
+pub fn item_file(db: &Connection, id: &str) -> Result<Option<String>> {
+    let found = db.query_row("SELECT output_file FROM item WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+    found.ok_or_else(|| anyhow!("no item {id}"))
 }
 
 /// Finds the one ID that starts with `prefix`, so people need not type all of it.
@@ -579,5 +697,29 @@ mod tests {
         assert_eq!(on_disk().0, 1);
         store.read(|_, _| Ok(())).await.unwrap();
         assert_eq!(on_disk(), (2, "ab|c".into()));
+    }
+
+    #[test]
+    fn an_older_database_gets_titles_and_keeps_its_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&MIGRATIONS[..7].concat()).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 7;
+             INSERT INTO thread (id, cwd, access) VALUES ('a', '/', 'full');
+             INSERT INTO turn (id, thread_id, prompt, status) VALUES ('t', 'a', char(10) || ' Fix it ' || char(10) || 'now', 'completed');
+             INSERT INTO thread (id, cwd, access, parent_turn) VALUES ('b', '/', 'full', 't');
+             INSERT INTO turn (id, thread_id, prompt, status) VALUES ('u', 'b', 'Another agent.' || char(10, 10) || 'Review it' || char(10) || 'well', 'completed');
+             INSERT INTO thread (id, cwd, access) VALUES ('c', '/', 'full');",
+        )
+        .unwrap();
+        drop(db);
+        drop(Store::open(&path).unwrap());
+        let list = list(&Connection::open(&path).unwrap(), false).unwrap();
+        let titles: Vec<_> = list.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Fix it", "Review it", ""]);
+        assert!(list.iter().all(|t| t.updated_at >= t.created_at && t.created_at > 0));
+        assert_eq!((list[1].parent.as_deref(), list[2].status), (Some("a"), None));
     }
 }

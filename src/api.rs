@@ -1,5 +1,6 @@
 //! The WebSocket API. Clients send `{"id", "method", "params"}` and get `{"id", "result"}` or
-//! `{"id", "error"}`. After `thread.watch` they also get `{"event"}` messages.
+//! `{"id", "error"}`. After `hub.watch` or `thread.watch` they also get `{"event"}` messages, until
+//! they disconnect. So a client that shows one thread after another opens a connection for each.
 
 use crate::delegation::{MAX_WAIT, Task};
 use crate::hub::Hub;
@@ -113,8 +114,10 @@ async fn handle(hub: Arc<Hub>, out: mpsc::Sender<String>, text: String) {
             return;
         }
     };
-    if call.method == "thread.watch" {
-        return watch(hub, out, call).await;
+    match call.method.as_str() {
+        "hub.watch" => return watch_all(hub, out, call).await,
+        "thread.watch" => return watch(hub, out, call).await,
+        _ => {}
     }
     let reply = match dispatch(&hub, &call.method, call.params).await {
         Ok(result) => json!({ "id": call.id, "result": result }),
@@ -170,6 +173,26 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
         decision: Decision,
     }
     #[derive(Deserialize)]
+    struct List {
+        #[serde(default)]
+        archived: bool,
+    }
+    #[derive(Deserialize)]
+    struct History {
+        thread_id: String,
+        before: String,
+    }
+    #[derive(Deserialize)]
+    struct Archive {
+        thread_id: String,
+        archived: bool,
+    }
+    #[derive(Deserialize)]
+    struct Output {
+        item_id: String,
+        bytes: u64,
+    }
+    #[derive(Deserialize)]
     struct Find {
         kind: String,
         prefix: String,
@@ -184,7 +207,22 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
             let p: RemoveWorktree = params(p)?;
             json!(hub.remove_worktree(&p.thread_id, p.ignored).await?)
         }
-        "thread.list" => json!(hub.store.read(|db, _| store::list(db)).await?),
+        "thread.list" => {
+            let List { archived } = params(p)?;
+            json!(hub.store.read(move |db, _| store::list(db, archived)).await?)
+        }
+        "thread.history" => {
+            let p: History = params(p)?;
+            json!(hub.history(p.thread_id, p.before).await?)
+        }
+        "thread.archive" => {
+            let p: Archive = params(p)?;
+            json!(hub.archive(p.thread_id, p.archived).await?)
+        }
+        "item.output" => {
+            let p: Output = params(p)?;
+            json!(hub.output(p.item_id, p.bytes).await?)
+        }
         "thread.stop" => json!(hub.stop(&params::<ThreadId>(p)?.thread_id).await?),
         "turn.send" => {
             let p: Send = params(p)?;
@@ -219,6 +257,34 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, p: Value) -> Result<Value> {
     })
 }
 
+/// Sends the list of threads as it is now, then each thread whose summary changes, new ones included.
+async fn watch_all(hub: Arc<Hub>, out: mpsc::Sender<String>, call: Call) {
+    let mut events = hub.store.subscribe();
+    let read = |db: &_, seq| Ok(HubSnapshot { seq, threads: store::list(db, false)? });
+    let (seen, reply) = match hub.store.read(read).await {
+        Ok(s) => (s.seq, json!({ "id": call.id, "result": s })),
+        Err(e) => (u64::MAX, json!({ "id": call.id, "error": format!("{e:#}") })),
+    };
+    if out.send(reply.to_string()).await.is_err() || seen == u64::MAX {
+        return;
+    }
+    loop {
+        let event = match events.recv().await {
+            Ok(e) if e.seq > seen && matches!(e.event, Event::Thread { .. }) => e,
+            Ok(_) => continue,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let lagged = Envelope { seq: 0, thread_id: String::new(), event: Event::Lagged };
+                let _ = out.send(json!({ "event": lagged }).to_string()).await;
+                return;
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        if out.send(json!({ "event": event }).to_string()).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Sends the thread as it is now, then every later change.
 async fn watch(hub: Arc<Hub>, out: mpsc::Sender<String>, call: Call) {
     let thread_id = call.params["thread_id"].as_str().unwrap_or_default().to_owned();
@@ -238,7 +304,7 @@ async fn watch(hub: Arc<Hub>, out: mpsc::Sender<String>, call: Call) {
     }
     loop {
         let event = match events.recv().await {
-            Ok(e) if e.seq <= seen => continue,
+            Ok(e) if e.seq <= seen || matches!(e.event, Event::Thread { .. }) => continue,
             Ok(e) if e.thread_id == thread_id => {
                 if let Event::Delegated { thread, .. } = &e.event {
                     children.insert(thread.id.clone());

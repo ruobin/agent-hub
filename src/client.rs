@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Message, http::header};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -26,7 +27,10 @@ impl Client {
             serde_json::from_slice(&std::fs::read(home.join(ADDRESS_FILE)).context(hint)?)?;
         let mut request = format!("ws://127.0.0.1:{}/", address.port).into_client_request()?;
         request.headers_mut().insert(header::AUTHORIZATION, format!("Bearer {}", address.token).parse()?);
-        let (socket, _) = tokio_tungstenite::connect_async(request).await.context(hint)?;
+        // One long turn can be larger than the usual limits, and the daemon is trusted.
+        let config = WebSocketConfig::default().max_message_size(None).max_frame_size(None);
+        let (socket, _) =
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true).await.context(hint)?;
         Ok(Self { socket, next_id: 0, events: VecDeque::new() })
     }
 

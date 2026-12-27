@@ -4,7 +4,7 @@ use agent_hub::client::Client;
 use agent_hub::model::*;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -82,6 +82,7 @@ impl Crash {
             worktree: None,
             delegate: false,
             parent_turn: None,
+            title: None,
         };
         self.client().await.call::<Thread>("thread.new", json!(thread)).await.unwrap().id
     }
@@ -815,7 +816,19 @@ async fn an_agent_delegates_and_reads_the_answers() {
     assert_eq!((&read["branch"], &read["uncommitted_files"]), (&json!("elsewhere"), &json!(1)));
     assert_eq!(read["steps"], "first second");
     let threads: Vec<ThreadSummary> = c.client().await.call("thread.list", json!({})).await.unwrap();
-    assert_eq!(threads.iter().filter(|t| t.parent.as_deref() == Some(parent.as_str())).count(), 2);
+    let children: Vec<_> = threads.iter().filter(|t| t.parent.as_deref() == Some(parent.as_str())).collect();
+    // Named after the task, not after what we tell every delegated agent.
+    assert_eq!(children.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["do a part", "do a part"]);
+
+    // They are hidden along with their parent, once it is done.
+    let p = json!({ "thread_id": parent, "archived": true });
+    let e = c.client().await.call::<Value>("thread.archive", p.clone()).await.unwrap_err();
+    assert!(e.to_string().contains("is working"), "{e}");
+    c.stop().await;
+    c.client().await.call::<Value>("thread.archive", p).await.unwrap();
+    let hidden: Vec<ThreadSummary> =
+        c.client().await.call("thread.list", json!({ "archived": true })).await.unwrap();
+    assert_eq!(hidden.len(), 3);
 }
 
 #[tokio::test]

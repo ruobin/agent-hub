@@ -3,14 +3,14 @@
 use crate::agent::{AgentCommand, AgentEvent, AgentHandle, AgentItem, Found};
 use crate::hub::Config;
 use crate::model::*;
-use crate::output::OutputFile;
+use crate::output::{OutputFile, Outputs};
 use crate::process::crash_point;
 use crate::providers::Providers;
 use crate::store::{self, Store};
 use crate::worktree;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
@@ -68,7 +68,8 @@ struct Actor {
     turn: Option<Turn>,
     /// This turn's items, by the agent's ID.
     items: HashMap<String, Item>,
-    outputs: Arc<Mutex<HashMap<String, OutputFile>>>,
+    /// Shared by all threads.
+    outputs: Outputs,
     /// Open approvals, by the agent's key.
     approvals: HashMap<String, Approval>,
     /// Streamed text waiting to be written together.
@@ -85,6 +86,7 @@ pub async fn run(
     store: Store,
     config: Arc<Config>,
     providers: Arc<Providers>,
+    outputs: Outputs,
     thread: Thread,
     mut requests: mpsc::Receiver<Request>,
 ) {
@@ -98,7 +100,7 @@ pub async fn run(
         starts: 0,
         turn: None,
         items: HashMap::new(),
-        outputs: Arc::default(),
+        outputs,
         approvals: HashMap::new(),
         pieces: Vec::new(),
         piece_bytes: 0,
@@ -122,6 +124,9 @@ pub async fn run(
         Err(e) => {
             tracing::error!("thread {} stopped: {e:#}", actor.thread.id);
             requests.close();
+            for item in actor.items.values() {
+                actor.outputs.lock().unwrap().remove(&item.id);
+            }
             actor.close_agent().await;
         }
     }
@@ -290,6 +295,8 @@ impl Actor {
                     status: TurnStatus::Queued,
                     native_id: None,
                     error: None,
+                    created_at: now(),
+                    ended_at: None,
                 };
                 let saved = self
                     .store
@@ -302,6 +309,7 @@ impl Actor {
                             return Ok(old);
                         }
                         tx.save_turn(&turn)?;
+                        tx.set_archived(&turn.thread_id, false)?;
                         Ok(turn)
                     })
                     .await;
@@ -607,9 +615,11 @@ impl Actor {
     async fn release_turn(&mut self) -> Result<Option<Turn>> {
         self.flush().await?;
         let outputs = self.outputs.clone();
+        let ids: Vec<_> = self.items.values().map(|i| i.id.clone()).collect();
         self.store
             .write(move |_| {
-                for (_, file) in outputs.lock().unwrap().drain() {
+                let mut outputs = outputs.lock().unwrap();
+                for file in ids.iter().filter_map(|id| outputs.remove(id)) {
                     file.finish()?;
                 }
                 Ok(())

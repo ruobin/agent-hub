@@ -55,6 +55,7 @@ fn requests_match_the_schema() {
                 worktree: None,
                 delegate: false,
                 parent_turn: None,
+                title: None,
             };
             let (_, p) = open_thread(&t, Some(&mcp));
             check(file, &p);

@@ -153,4 +153,4 @@ streaming. SQLite writes whole 4 KB pages, so slow text cannot get near 5 withou
    and fx, need their own flags and checks. We use a few messages, so no protocol crate.
 5. **Delegation (done 2026-12-27).** See [delegation.md](delegation.md).
 6. **Git worktrees (done 2026-12-27).** See [worktrees.md](worktrees.md).
-7. **Desktop app (proposed).** See [gui.md](gui.md).
+7. **Desktop app.** The daemon's part was done on 2026-12-27. See [gui.md](gui.md).

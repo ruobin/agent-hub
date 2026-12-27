@@ -99,6 +99,9 @@ pub struct Thread {
     /// The turn that delegated this thread's work, if one did.
     #[serde(default)]
     pub parent_turn: Option<String>,
+    /// Without one, the first line of the first prompt serves.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +121,9 @@ pub struct Turn {
     pub status: TurnStatus,
     pub native_id: Option<String>,
     pub error: Option<String>,
+    /// Both in seconds since 1970. The end is when we learned of it.
+    pub created_at: i64,
+    pub ended_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,7 +178,11 @@ pub enum Event {
         thread: Thread,
         task: String,
     },
-    /// The client fell behind and must watch the thread again.
+    /// Something in the list of threads changed. Only `hub.watch` sends these.
+    Thread {
+        summary: ThreadSummary,
+    },
+    /// The client fell behind and must watch again.
     Lagged,
 }
 
@@ -193,15 +203,63 @@ pub struct Snapshot {
     pub approvals: Vec<Approval>,
     /// Threads this one delegated to that are still at work, and their open approvals.
     pub delegated: Vec<(Thread, Vec<Approval>)>,
+    /// There are older turns, which `thread.history` returns.
+    pub more: bool,
+}
+
+/// Some of a thread's turns, oldest first, with their items.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Page {
+    pub turns: Vec<Turn>,
+    pub items: Vec<Item>,
+    /// There are turns older than these.
+    pub more: bool,
+}
+
+/// The end of what a command printed. It includes every `Output` event up to `seq`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OutputEnd {
+    pub seq: u64,
+    pub text: String,
+    /// Nothing before `text` was left out.
+    pub whole: bool,
+}
+
+/// All threads that are not archived. Later changes have a higher `seq`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubSnapshot {
+    pub seq: u64,
+    pub threads: Vec<ThreadSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub thread: Thread,
-    pub last_turn: Option<Turn>,
-    pub open_approvals: u32,
+    pub title: String,
+    /// Of the turn at work, or else of the latest. None if there are no turns yet.
+    pub status: Option<TurnStatus>,
+    pub error: Option<String>,
+    /// Those that wait for an answer.
+    pub approvals: Vec<Approval>,
+    pub archived: bool,
+    pub created_at: i64,
+    /// When its latest turn was sent, or ended.
+    pub updated_at: i64,
     /// The thread that delegated this one.
     pub parent: Option<String>,
+}
+
+const MAX_TITLE: usize = 120;
+
+/// The first line that says something.
+pub fn title(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    line.chars().take(MAX_TITLE).collect()
+}
+
+/// Seconds since 1970.
+pub fn now() -> i64 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() as i64)
 }
 
 pub fn new_id() -> String {
